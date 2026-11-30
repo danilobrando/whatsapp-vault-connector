@@ -56,9 +56,17 @@ test('audit dossier validation catches omitted GHSA, false no-afecta, and false-
   const falseNoAfecta = {
     ...dossier,
     decision: 'no afecta',
-    audit: { ...dossier.audit, stdout: '@whiskeysockets/baileys@6.7.24 GHSA-qvv5-jq5g-4cgg' },
+    audit: {
+      ...dossier.audit,
+      stdout: JSON.stringify({
+        vulnerabilities: { '@whiskeysockets/baileys': {} },
+        metadata: { vulnerabilities: { total: 1 } },
+      }),
+      jsonValid: true,
+      treeVulnerabilityCount: 1,
+    },
   }
-  assert.ok(validateAuditDossier(falseNoAfecta).some((p) => p.includes('cannot mark no afecta')))
+  assert.ok(validateAuditDossier(falseNoAfecta).some((p) => p.includes('decision does not match valid npm JSON evidence')))
   const falseClean = {
     ...dossier,
     audit: { ...dossier.audit, exitCode: 1 },

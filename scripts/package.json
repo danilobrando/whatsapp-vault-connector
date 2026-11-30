@@ -30,6 +30,6 @@
     "fast-uri": "^3.1.6"
   },
   "optionalDependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0"
+    "@modelcontextprotocol/sdk": "^1.32.2"
   }
 }

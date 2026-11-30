@@ -13,6 +13,7 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 
 ### Changed
 - Pin Baileys to 6.7.24 across both packages. Existing credentials made with 6.17.x still need a manual test before recommending an update.
+- Upgrade the optional MCP SDK from 1.29.0 to 1.32.2; the lockfile also updates transitive dependencies including proxy-addr, follow-redirects, zod, body-parser, qs, and hono.
 
 ## [3.0.1] — 2026-10-13
 

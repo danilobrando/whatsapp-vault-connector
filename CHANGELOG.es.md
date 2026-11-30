@@ -10,6 +10,7 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 
 ### Cambiado
 - Baileys queda fijado en 6.7.24 para ambos paquetes. Las credenciales creadas con 6.17.x requieren un ensayo manual antes de recomendar la actualización.
+- Se actualiza el SDK MCP opcional de 1.29.0 a 1.32.2 y el lockfile incorpora versiones transitivas más recientes, entre ellas proxy-addr, follow-redirects, zod, body-parser, qs y hono.
 
 ## [3.0.1] — 2026-10-13
 

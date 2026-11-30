@@ -1,30 +1,50 @@
 # Revisión de Danny — S3-0963
 
-**Borrador para revisar; no publicar.**
+**Estado: borrador, sin publicar.**
 
-## Diferencias preparadas
+## Cambios y auditoría
 
-- Una línea 3.1.0 para Mac/Windows, pin Baileys 6.7.24 y compatibilidad de exportaciones 6.7.x/6.17.x.
-- MCP opcional con elección guardada; el actualizador instalado usa fuente registrada o `--source`, reinstala desde lockfile cuando cambia y conserva cada archivo de autenticación.
-- Windows continúa de solo lectura; Mac conserva los comandos de envío existentes, que requieren la elección explícita de MCP para las herramientas Claude.
+- Se actualizó el SDK MCP opcional de `1.29.0` a `1.32.2`; el lockfile actualiza transitivas como `proxy-addr` 2.0.8, `follow-redirects` 1.16.3, `zod` 4.6.7, `body-parser` 2.4.0, `qs` 6.17.1 y `hono` 4.13.23.
+- Después de ese cambio y de `npm audit fix`, `npm audit --omit=dev --package-lock-only --json` salió 0 y el JSON reporta **0 avisos** en el árbol. El informe válido no lista `@whiskeysockets/baileys` ni `GHSA-qvv5-jq5g-4cgg`: decisión **no afecta** para Baileys. El expediente conserva stdout/stderr, código de salida, validez del JSON y el total de avisos.
+- Baileys permanece clavado en `6.7.24`. El GHSA afecta versiones `<6.7.22` y señala `6.7.22` como corregida; `6.7.24` queda fuera del rango.
 
-## Evidencia disponible
+## Paquetes
 
-- Base local de las referencias: `git rev-list --left-right --count origin/main...origin/windows-v3` → `0 8`; `origin/main` `67a2fabd4e414ddec7656f95890860de81f42c3e`; `origin/windows-v3` `1b79d981f0069488eda9bd495ab4052256fbe839`. Push de `origin` configurado como `NO_PUSH`. El `git fetch` y la consulta remota final no pudieron resolver `github.com`.
-- Pruebas locales exitosas: `version-310.test.mjs`, `sync-baileys.test.mjs`, `update-in-place.test.mjs` y `mcp-optional.test.mjs` (cada una ejecutada por separado, exit 0).
-- ZIP Mac armado: `whatsapp-vault-connector-v3.1.0-mac.zip`, SHA-256 `d92d3409dc97e1bec040b2546a31a9adefb6db6e8ea5a8cf106ae8d847c82b5c`; el inventario contiene 22 archivos y no contiene `node_modules`.
-- ZIP Windows pendiente: no se pudo instalar Baileys porque el registro no resolvió; el constructor rechazó continuar sin la dependencia. No se atribuye hash al artefacto que no existe.
-- `npm audit --omit=dev --package-lock-only --json` salió con código 1 y `ENOTFOUND registry.npmjs.org`; [el expediente](audit-3.1.0.json) guarda salida cruda y `sin determinar`. El upstream de GHSA-qvv5-jq5g-4cgg fija el rango afectado antes de 6.7.22 y señala 6.7.22 como corregida; revisar ese dato junto con una auditoría de registro accesible.
+- Mac: `whatsapp-vault-connector-v3.1.0-mac.zip`, SHA-256 `c34e07da48f2fb1a23ff04db76e95ec2fc299815a041308163547bfaa2d9f997`.
+- Windows: `whatsapp-vault-connector-v3.1.0-win-x64.zip`, SHA-256 `14d2c33e814c133b664ce99bbfdec79bd0c7d7ba0beec38de368329606a19606`. Contiene 114 paquetes; `check-readonly` pasó con 2301 entradas y sin superficie de envío.
+- ZIPs y sidecars están en `../out-310/`; cada SHA coincide con su artefacto. Los cambios de ronda 2 no alteran el inventario del ZIP Mac.
 
-## Riesgos y siguiente paso
+## Pruebas
 
-- **Riesgo abierto:** una sesión creada por Baileys 6.17.x puede pedir un QR al bajar a 6.7.24. La prueba usa claves sintéticas y un doble inyectado con `--import`; no demuestra compatibilidad de credenciales reales.
-- Siguiente paso fuera de esta ficha: ensayo manual en una cuenta de prueba y evaluar si `scripts/migrate-jids.py` aplica. No se ha usado sobre una instalación real.
-- Falta instalar las dependencias, producir el ZIP Windows y ejecutar las verificaciones conjuntas de ambos paquetes antes de considerar lista esta rama.
+Cada archivo se ejecutó por separado con `OUT=../out-310 node --test <archivo>`:
 
-## Dos acciones que siguen separadas
+| Archivo | Exit |
+|---|---:|
+| `scripts/test/audit-310.test.mjs` | 0 |
+| `scripts/test/build-win.test.mjs` | 0 |
+| `scripts/test/check-readonly.test.mjs` | 0 |
+| `scripts/test/mcp-optional.test.mjs` | 0 |
+| `scripts/test/package-310.test.mjs` | 0 |
+| `scripts/test/release-notes-310.test.mjs` | 0 |
+| `scripts/test/sync-baileys.test.mjs` | 0 |
+| `scripts/test/update-in-place.test.mjs` | 0 |
+| `scripts/test/version-310.test.mjs` | 0 |
+| `scripts/test/zip.test.mjs` | 0 |
+| `scripts/win/test/allowlist.test.mjs` | 0 |
+| `scripts/win/test/cli.test.mjs` | 0 |
+| `scripts/win/test/exitcodes.test.mjs` | 0 |
+| `scripts/win/test/export.test.mjs` | 0 |
+| `scripts/win/test/fsutil.test.mjs` | 0 |
+| `scripts/win/test/privacy.test.mjs` | 0 |
 
-- **Push a `main`:** habilitaría actualización para todas las instalaciones desde clon.
-- **Publicar el release de GitHub:** haría visible la descarga del release.
+La prueba nueva de auditoría cubre un informe JSON válido con un aviso en otro paquete y exit 1 (Baileys queda como «no afecta» y el total se conserva), un JSON ilegible («sin determinar») y reportes que sí listan Baileys o el GHSA. `package-310.test.mjs` repitió ambos armados y comparó bytes y sidecars.
 
-No se hizo ninguna de las dos. Ambas esperan tu revisión y un segundo sí. No se creó tag local ni remoto. El ZIP Mac y su `.sha256` quedaron fuera del clon, en `../out/`.
+## Riesgo abierto y actualización
+
+- **Riesgo abierto:** una sesión creada con Baileys 6.17.x podría requerir un QR al bajar a 6.7.24. La prueba usa credenciales sintéticas y un doble de Baileys inyectado con `--import`; no prueba compatibilidad con credenciales reales ni migra una instalación.
+- Siguiente paso fuera de esta ficha: ensayo manual con una cuenta de prueba y evaluar si `scripts/migrate-jids.py` aplica. No ejecutar sobre una instalación real en esta revisión.
+- El actualizador instalado usa el clon registrado o una fuente extraída indicada con `--source`; conserva `baileys_auth/` y respeta si MCP se eligió al instalar.
+
+## Publicación
+
+La rama y el commit quedan locales, con push de `origin` configurado como `NO_PUSH`. No hubo push, tag ni release. **Push a `main` = actualización disponible para todas las instalaciones desde clon.** Publicar el release de GitHub es otra acción; ambas esperan revisión y un segundo sí. No se creó el tag local `v3.1.0`.
