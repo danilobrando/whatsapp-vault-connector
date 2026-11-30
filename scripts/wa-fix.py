@@ -136,8 +136,14 @@ def _label_refusal() -> str | None:
             where = f" It belongs to another install ({wd})." if wd else ""
         except Exception:
             pass
+    if where:
+        advice = (" Do NOT re-run install.sh without labels: it would take over that install. "
+                  "Use this install's own labels: WHATSAPP_DAEMON_LABEL=com.whatsapp-connector.<name>.daemon "
+                  "WHATSAPP_WATCHDOG_LABEL=com.whatsapp-connector.<name>.watchdog bash install.sh")
+    else:
+        advice = " Re-run this install's install.sh to recreate its plist."
     return (f"No launchd job runs this install ({SCRIPT_DIR}); refusing to touch "
-            f"'{DAEMON_LABEL}'.{where} Re-run this install's install.sh to recreate its plist.")
+            f"'{DAEMON_LABEL}'.{where}{advice}")
 HEARTBEAT_FILE = SCRIPT_DIR / ".daemon_heartbeat"
 AUDIT_FILE = SCRIPT_DIR / "audit.jsonl"
 
@@ -694,7 +700,9 @@ def run_checks() -> list[CheckResult]:
         results.append(CheckResult(
             FAIL, "launchd-plist",
             _label_refusal() or "",
-            fix_manual=["Re-run this install's install.sh to recreate its own plist."],
+            fix_manual=["Re-run install.sh with this install's own labels: "
+                        "WHATSAPP_DAEMON_LABEL=com.whatsapp-connector.<name>.daemon "
+                        "WHATSAPP_WATCHDOG_LABEL=com.whatsapp-connector.<name>.watchdog bash install.sh"],
         ))
     elif not LAUNCHD_PLIST.is_file():
         results.append(CheckResult(

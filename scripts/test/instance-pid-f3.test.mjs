@@ -260,6 +260,9 @@ test('R8 P1-2: an install with no plist of its own never touches the default lab
       assert.equal(checks['daemon-process'].status, 'FAIL')
       assert.equal(checks['launchd-plist'].status, 'FAIL')
       assert.match(checks['launchd-plist'].detail, /another install/)
+      // The advice must not lead to a label-less re-install that takes over the other install.
+      assert.match(checks['launchd-plist'].detail, /Do NOT re-run install\.sh without labels/)
+      assert.match(checks['launchd-plist'].detail, /WHATSAPP_WATCHDOG_LABEL=/)
       const fix = wafix(soporte, e, 'fix', '--quiet')
       assert.notEqual(fix.status, null, fix.stderr)
       const rep = wafix(soporte, e, 'repair', '--yes')
@@ -404,5 +407,107 @@ test('R8 P1-2: the updater installed in one connector folder refuses to act on t
     assert.doesNotMatch(own.stderr, /refusing to touch another install/)
   } finally {
     cleanupFixture(f)
+  }
+})
+
+// A plist that belongs to another install, as a personal install writes it.
+function foreignPlists(home, otherDir) {
+  const la = path.join(home, 'Library', 'LaunchAgents')
+  fs.mkdirSync(la, { recursive: true })
+  const head = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
+  const files = {
+    [path.join(la, `${DEFAULT_LABEL}.plist`)]: `${head}<key>Label</key><string>${DEFAULT_LABEL}</string><key>ProgramArguments</key><array><string>/bin/bash</string><string>${otherDir}/run-daemon.sh</string></array><key>WorkingDirectory</key><string>${otherDir}</string></dict></plist>\n`,
+    [path.join(la, 'com.whatsapp-connector.watchdog.plist')]: `${head}<key>Label</key><string>com.whatsapp-connector.watchdog</string><key>ProgramArguments</key><array><string>/bin/bash</string><string>${otherDir}/wa-watchdog.sh</string></array></dict></plist>\n`,
+  }
+  for (const [file, body] of Object.entries(files)) fs.writeFileSync(file, body)
+  return files
+}
+
+const plistBytes = (files) => Object.keys(files).map((f) => fs.readFileSync(f, 'utf8'))
+
+test('R9 P2-1: update.sh with only the daemon label set never rewrites another install\'s watchdog', async () => {
+  const { createUpdateFixture, cleanupFixture, assertIsolatedDoubles } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const other = path.join(f.home, 'personal', 'connectors', 'whatsapp')
+    fs.mkdirSync(other, { recursive: true })
+    const files = foreignPlists(f.home, other)
+    delete files[path.join(f.home, 'Library', 'LaunchAgents', `${DEFAULT_LABEL}.plist`)]
+    const before = plistBytes(files)
+    const e = { ...f.env }
+    delete e.WHATSAPP_WATCHDOG_LABEL // default watchdog label = the other install's
+    assertIsolatedDoubles(f)
+    for (const updater of [f.installScript, path.join(f.source, 'update.sh')]) {
+      fs.writeFileSync(f.log, '')
+      const r = spawnSync('/bin/bash', [updater, '--source', f.source], { env: e, encoding: 'utf8', input: '', timeout: 30000 })
+      assert.equal(r.status, 1, r.stdout + r.stderr)
+      assert.match(r.stderr, /belongs to another install/)
+      assert.match(r.stderr, /WHATSAPP_WATCHDOG_LABEL/)
+      assert.doesNotMatch(fs.readFileSync(f.log, 'utf8'), /launchctl|npm/)
+      assert.deepEqual(plistBytes(files), before)
+    }
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R9 P2-2: install.sh without labels never takes over another install\'s launchd jobs', async () => {
+  const { createUpdateFixture, cleanupFixture, assertIsolatedDoubles, snapshotFiles } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const other = path.join(f.home, 'personal', 'connectors', 'whatsapp')
+    fs.mkdirSync(other, { recursive: true })
+    const files = foreignPlists(f.home, other)
+    const before = plistBytes(files)
+    const scriptsBefore = snapshotFiles(f.scriptsDir)
+    f.env.WA_MCP = 'false'
+    const e = { ...f.env }
+    delete e.WHATSAPP_DAEMON_LABEL
+    delete e.WHATSAPP_WATCHDOG_LABEL
+    assertIsolatedDoubles(f)
+    const r = spawnSync('/bin/bash', [path.join(SCRIPTS, '..', 'install.sh')], {
+      env: e, encoding: 'utf8', timeout: 30000,
+      input: [path.join(f.home, 'vault'), '', '', '', '', '', '', 'Y', '', '', ''].join('\n'),
+    })
+    assert.equal(r.status, 1, r.stdout + r.stderr)
+    assert.match(r.stderr, /belongs to another install/)
+    assert.match(r.stderr, /WHATSAPP_DAEMON_LABEL=.*WHATSAPP_WATCHDOG_LABEL=/)
+    // Only the read-only preflight (`npm --version`) may run before the refusal.
+    assert.doesNotMatch(fs.readFileSync(f.log, 'utf8').replace(/^npm --version\n/gm, ''), /launchctl|npm|tmutil/)
+    assert.deepEqual(plistBytes(files), before)
+    assert.deepEqual(snapshotFiles(f.scriptsDir), scriptsBefore)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R9 P3-5: without its own plist the watchdog neither kills its stale daemon nor trusts launchd for the default label', async () => {
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const personal = makeInstall(fx, 'personal')
+  writePlists(fx, DEFAULT_LABEL, personal)
+  const sp = startDaemon(soporte)
+  const pp = startDaemon(personal)
+  try {
+    await waitAlive(sp.pid); await waitAlive(pp.pid)
+    // Own daemon alive with a frozen heartbeat: restart is due, but the label is not ours.
+    const hb = path.join(soporte, '.daemon_heartbeat')
+    fs.writeFileSync(hb, '{}\n')
+    const old = new Date(Date.now() - 3600 * 1000)
+    fs.utimesSync(hb, old, old)
+    const wd = runWatchdog(soporte, env(fx))
+    assert.equal(wd.status, 0, wd.stderr)
+    assert.deepEqual(actions(fx), [], calls(fx))
+    // Not SIGTERMed (a killed child of this runner would linger as a zombie, so check the state).
+    const st = spawnSync('ps', ['-p', String(sp.pid), '-o', 'stat='], { encoding: 'utf8' }).stdout.trim()
+    assert.ok(st && !st.startsWith('Z'), `support daemon state: '${st}'`)
+    // lsof broken and launchd vouching for the personal daemon under the
+    // default label: an install that does not own that label must not adopt it.
+    const e = env(fx, { WA_LSOF_BIN: path.join(fx.stub, 'lsof-broken'), STUB_LIST_LABEL: DEFAULT_LABEL, STUB_LIST_PID: String(pp.pid) })
+    const w = watchdog(soporte, e)
+    assert.notEqual(w.pid, String(pp.pid))
+    assert.equal(daemonPid(soporte, e) === String(pp.pid), false)
+  } finally {
+    cleanup(fx, [sp, pp])
   }
 })

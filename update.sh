@@ -55,6 +55,38 @@ if [ -f "$UPDATER_DIR/daemon.mjs" ] && [ -f "$UPDATER_DIR/wa-fix.py" ] && ! [ "$
   echo "update: refusing to touch another install. Set WHATSAPP_DAEMON_LABEL and WHATSAPP_WATCHDOG_LABEL to this install's labels." >&2
   exit 1
 fi
+# Folder a launchd plist belongs to: the dir of the wa-watchdog.sh it runs,
+# else its WorkingDirectory; empty if neither can be read. Several installs can
+# share a Mac, so a plist is only rewritten, loaded or unloaded by its own install.
+plist_owner_dir() {
+  python3 -c '
+import os, sys, plistlib
+try:
+    x = plistlib.load(open(sys.argv[1], "rb"))
+except Exception:
+    sys.exit(0)
+args = [a for a in (x.get("ProgramArguments") or []) if isinstance(a, str)]
+w = [a for a in args if a.endswith("wa-watchdog.sh")]
+wd = x.get("WorkingDirectory")
+print(os.path.dirname(w[0]) if w else (wd if isinstance(wd, str) else ""))
+' "$1" 2>/dev/null || true
+}
+# Exit 0 if PLIST is absent, stale (its folder is gone) or belongs to DIR.
+plist_is_ours_or_free() {
+  local plist="$1" dir="$2" owner
+  [ -f "$plist" ] || return 0
+  owner="$(plist_owner_dir "$plist")"
+  [ -n "$owner" ] || return 1
+  [ -e "$owner" ] || return 0
+  [ -e "$dir" ] && [ "$owner" -ef "$dir" ]
+}
+# The watchdog label defaults separately. With only WHATSAPP_DAEMON_LABEL set,
+# the updater would unload, rewrite and reload ANOTHER install's watchdog.
+if ! plist_is_ours_or_free "$WATCHDOG_PLIST" "$SCRIPTS_DIR"; then
+  echo "update: '$LABEL_W' belongs to another install ($(plist_owner_dir "$WATCHDOG_PLIST")), not $SCRIPTS_DIR." >&2
+  echo "update: refusing to touch another install. Set WHATSAPP_WATCHDOG_LABEL to this install's watchdog label." >&2
+  exit 1
+fi
 
 # A mkdir lock is shared by updates, rollback and credential restoration.
 # exec preserves the PID; only that owner may reuse the lock on re-exec.

@@ -245,3 +245,39 @@ La revisión independiente dejó R7 lista y R8 lista con cambios por dos P1. Se 
 - Las huellas de Danny no cambiaron y su daemon sigue con el PID 5048.
 
 **Queda para 3.1.1:** `acquireLock` en `daemon.mjs` (P2-2) y los P3-3 a P3-6 de F2.
+
+## Ronda 10: los dos P2 de la re-revisión de R9, 30-nov
+
+La re-revisión de Sonnet sobre `00ef33b` dio «lista con cambios», sin P1.
+
+| Hallazgo | Corrección |
+|---|---|
+| P2-1: `update.sh` validaba la etiqueta del daemon y no la del watchdog. Con solo `WHATSAPP_DAEMON_LABEL`, reescribía el watchdog de otra instalación | Antes de cambiar nada, `update.sh` lee a qué carpeta pertenece el plist del watchdog (la del `wa-watchdog.sh` que ejecuta o su `WorkingDirectory`). Si es otra instalación, sale con 1 y pide `WHATSAPP_WATCHDOG_LABEL`. Vale para la copia instalada y para la de un ZIP o un clon. |
+| P2-2: la salida que sugería la negativa («re-run install.sh») pisaba la instalación por defecto | `install.sh` revisa los dos plists antes del `unload`. Si alguno pertenece a otra carpeta que existe, sale con 1 sin tocar nada y muestra el comando con etiquetas propias. El mensaje de `wa-fix` dice que no se reinstale sin etiquetas y da el mismo comando. |
+
+Un plist de una carpeta que ya no existe se puede reemplazar. Un plist ilegible hace que se detenga.
+
+**Pruebas nuevas, aisladas, sin tocar nada real:**
+- `update.sh` instalado y de paquete, con solo la variable del daemon: sale con 1, no llama a `launchctl` ni a `npm`, y el plist ajeno queda byte a byte.
+- `install.sh` sin variables frente a los plists de otra instalación: sale con 1, solo corre la comprobación `npm --version`, y los plists y la carpeta quedan iguales.
+- El mensaje de `wa-fix` ya no aconseja reinstalar sin etiquetas.
+- Cierra P3-5: sin plist propio, el watchdog no mata a su daemon con el heartbeat vencido y no adopta el PID que launchd da para la etiqueta por defecto.
+
+**Mutantes, todos en rojo:**
+- sin la guarda de `update.sh`;
+- el ayudante que siempre dice «es mía», en `update.sh` y en `install.sh`;
+- sin la guarda de `install.sh`;
+- volver al consejo viejo;
+- `launchd_pid` sin la condición de etiqueta verificada;
+- la guarda del watchdog movida después del `kill`. Este mutante primero salió verde, porque un hijo muerto queda zombi; la prueba ahora mira el estado del proceso.
+
+**Suites:** Mac 110/110 y Windows 25/25. El ZIP Mac tiene SHA-256 `58703db6…2f25`; el de Windows no cambia. No se probó nada en vivo, y las huellas de Danny no cambiaron (daemon 5048).
+
+**Queda para 3.1.1:**
+- P3-1: distinguir «`ps` falló» de «no existe», y daemon propio caído con `lsof` roto;
+- P3-2: sin plist propio, no leer el watchdog ajeno en el doctor;
+- P3-3: dos plists para la misma carpeta;
+- P3-4: descubrimiento de la etiqueta en el `update.sh` instalado;
+- `acquireLock`;
+- los P3 de F2.
+- La copia de Soporte tiene los guiones de R9: los de R10 no se instalaron, por la regla de no probar en vivo. Hasta actualizarla, Soporte se actualiza o reinstala solo con sus dos variables.

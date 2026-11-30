@@ -111,6 +111,43 @@ LAUNCHD_LABEL_WATCHDOG="${WHATSAPP_WATCHDOG_LABEL:-com.whatsapp-connector.watchd
 # state in one tree that's easy to back up / migrate / uninstall.
 SCRIPTS_DIR="$VAULT_ROOT/connectors/whatsapp"
 
+# Folder a launchd plist belongs to: the dir of the wa-watchdog.sh it runs,
+# else its WorkingDirectory; empty if neither can be read. Several installs can
+# share a Mac, so a plist is only rewritten, loaded or unloaded by its own install.
+plist_owner_dir() {
+  python3 -c '
+import os, sys, plistlib
+try:
+    x = plistlib.load(open(sys.argv[1], "rb"))
+except Exception:
+    sys.exit(0)
+args = [a for a in (x.get("ProgramArguments") or []) if isinstance(a, str)]
+w = [a for a in args if a.endswith("wa-watchdog.sh")]
+wd = x.get("WorkingDirectory")
+print(os.path.dirname(w[0]) if w else (wd if isinstance(wd, str) else ""))
+' "$1" 2>/dev/null || true
+}
+# Exit 0 if PLIST is absent, stale (its folder is gone) or belongs to DIR.
+plist_is_ours_or_free() {
+  local plist="$1" dir="$2" owner
+  [ -f "$plist" ] || return 0
+  owner="$(plist_owner_dir "$plist")"
+  [ -n "$owner" ] || return 1
+  [ -e "$owner" ] || return 0
+  [ -e "$dir" ] && [ "$owner" -ef "$dir" ]
+}
+# A re-install unloads and rewrites both plists. Without this check, installing
+# a second vault with the default labels would take over the first install's
+# launchd jobs.
+for _plist in "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_DAEMON}.plist" "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_WATCHDOG}.plist"; do
+  if ! plist_is_ours_or_free "$_plist" "$SCRIPTS_DIR"; then
+    err "$(basename "$_plist" .plist) belongs to another install ($(plist_owner_dir "$_plist")), not $SCRIPTS_DIR."
+    err "Nothing was changed. To install a second account, give it its own labels:"
+    err "  WHATSAPP_DAEMON_LABEL=com.whatsapp-connector.<name>.daemon WHATSAPP_WATCHDOG_LABEL=com.whatsapp-connector.<name>.watchdog bash install.sh"
+    exit 1
+  fi
+done
+
 echo
 if [ "${WA_MCP+x}" = x ]; then
   case "$WA_MCP" in
