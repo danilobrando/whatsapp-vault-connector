@@ -5,7 +5,25 @@
  * https://github.com/danilobrando/whatsapp-vault-connector
  */
 
-import makeWASocket, { useMultiFileAuthState, downloadMediaMessage } from '@whiskeysockets/baileys'
+const baileys = await import('@whiskeysockets/baileys')
+let resolveBaileys
+try {
+  ;({ resolveBaileys } = await import('./lib/baileys-compat.mjs'))
+} catch (err) {
+  if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err
+  resolveBaileys = (namespace) => {
+    const fallback = namespace?.default
+    const read = (name) => namespace?.[name] ?? fallback?.[name] ?? fallback?.default?.[name]
+    const resolved = {
+      makeWASocket: namespace?.makeWASocket ?? (typeof fallback === 'function' ? fallback : fallback?.makeWASocket),
+      useMultiFileAuthState: read('useMultiFileAuthState'),
+      downloadMediaMessage: read('downloadMediaMessage'),
+    }
+    for (const name of Object.keys(resolved)) if (typeof resolved[name] !== 'function') throw new Error(`Baileys ${name} export not found — incompatible version?`)
+    return resolved
+  }
+}
+const { makeWASocket, useMultiFileAuthState, downloadMediaMessage } = resolveBaileys(baileys)
 import pino from 'pino'
 import fs from 'fs'
 import path from 'path'

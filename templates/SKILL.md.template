@@ -124,10 +124,14 @@ After wa-fix + manual steps both done and still failing, suggest contacting the 
 When the user asks to update the connector (trigger phrases in the frontmatter), run:
 
 ```bash
-bash "__SCRIPTS_DIR__/update.sh"
+if [ -f "__SCRIPTS_DIR__/update.sh" ]; then
+  bash "__SCRIPTS_DIR__/update.sh"
+else
+  bash "__CLONE_DIR__/update.sh"
+fi
 ```
 
-The installed updater uses the checkout recorded at installation. It refreshes that checkout from `main`, then copies the programs and templates and runs `npm ci` from the lockfile only when it changes. It preserves the authentication directory and other state. From a ZIP, extract the new Mac package and run `bash "__SCRIPTS_DIR__/update.sh" --source "/path/to/extracted/package"`.
+The installed updater uses the checkout recorded at installation. It refreshes that checkout from `main`, stages dependencies before changing the live install, then replaces programs and templates as one recoverable update. It preserves the authentication directory and other state. If it detects that installed Baileys is newer than the package (the expected transition for 2.11/2.12), it stops and asks you to review the session risk. Continue only after that review with `--allow-baileys-downgrade`; the updater first saves `baileys_auth/` to a private backup. From a ZIP, extract the new Mac package and run `bash "__SCRIPTS_DIR__/update.sh" --source "/path/to/extracted/package"`. A one-off `--source` does not replace an existing registered checkout, so pass each new ZIP extraction explicitly.
 
 ### How to interpret update.sh output
 
@@ -188,7 +192,7 @@ If `~/.claude/settings.json` already exists with other hooks, merge the new one 
 | Path | Role |
 |---|---|
 | `__SCRIPTS_DIR__/daemon.mjs` | Persistent Baileys connection; IPC server; messageStore |
-| `__SCRIPTS_DIR__/mcp-server.mjs` | MCP server exposing `whatsapp_send`, `whatsapp_search_contacts`, `whatsapp_read_recent`, `whatsapp_daemon_status` |
+| `__SCRIPTS_DIR__/mcp/mcp-server.mjs` | MCP server exposing `whatsapp_send`, `whatsapp_search_contacts`, `whatsapp_read_recent`, `whatsapp_daemon_status` |
 | `__SCRIPTS_DIR__/sync.mjs` | One-shot QR pairing + history export (`--groups` to include group chats) |
 | `__SCRIPTS_DIR__/wa-fix.py` | Self-healing: doctor + fix + repair + version. Repair is the escalation for any drift signal. |
 | `__SCRIPTS_DIR__/wa-watchdog.sh` | Periodic launchd job (60s) that kills + restarts daemon when heartbeat goes stale |

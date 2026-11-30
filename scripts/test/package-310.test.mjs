@@ -9,12 +9,20 @@ import { listZip, readZip } from '../lib/zip.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const OUT = process.env.OUT
+assert.ok(OUT, 'OUT is required for package inventory and reproducibility checks')
 const MAC = 'whatsapp-vault-connector-v3.1.0-mac.zip'
 const WIN = 'whatsapp-vault-connector-v3.1.0-win-x64.zip'
 const exec = (command, args, options = {}) => spawnSync(command, args, { cwd: ROOT, encoding: 'utf8', ...options })
 const digest = (buf) => crypto.createHash('sha256').update(buf).digest('hex')
 
-test('both real ZIPs match the positive inventories, hashes, privacy and repeat-build bytes', { skip: !OUT }, () => {
+function verifySidecar(archivePath) {
+  const bytes = fs.readFileSync(archivePath)
+  const sidecarPath = `${archivePath}.sha256`
+  const expected = fs.readFileSync(sidecarPath, 'utf8')
+  assert.equal(expected, `${digest(bytes)}  ${path.basename(archivePath)}\n`)
+}
+
+test('both real ZIPs match the positive inventories, hashes, privacy and repeat-build bytes', () => {
   const macPath = path.join(OUT, MAC)
   const winPath = path.join(OUT, WIN)
   assert.ok(fs.existsSync(macPath), `missing ${macPath}`)
@@ -24,7 +32,8 @@ test('both real ZIPs match the positive inventories, hashes, privacy and repeat-
     'install.sh', 'update.sh', 'LICENSE', 'THIRD-PARTY-LICENSES.md', 'README.md',
     'scripts/daemon.mjs', 'scripts/sync.mjs', 'scripts/lib/baileys-compat.mjs',
     'scripts/send.mjs', 'scripts/send-document.mjs',
-    'scripts/mcp-server.mjs', 'scripts/download_wa_photo.mjs', 'scripts/atomic-auth-state.mjs',
+    'scripts/mcp/mcp-server.mjs', 'scripts/mcp/package.json', 'scripts/mcp/package-lock.json',
+    'scripts/download_wa_photo.mjs', 'scripts/atomic-auth-state.mjs',
     'scripts/wa-fix.py', 'scripts/wa-watchdog.sh', 'scripts/run-daemon.sh',
     'scripts/package.json', 'scripts/package-lock.json',
     ...fs.readdirSync(path.join(ROOT, 'templates')).filter((name) => fs.statSync(path.join(ROOT, 'templates', name)).isFile()).map((name) => `templates/${name}`),
@@ -36,24 +45,33 @@ test('both real ZIPs match the positive inventories, hashes, privacy and repeat-
   const macText = readZip(macBuf).map((entry) => entry.data.toString('utf8')).join('\n')
   assert.doesNotMatch(macText, /\/Users\/[^\s"']+/)
   assert.doesNotMatch(macText, /\b\d{7,15}@[a-z.]+\b/i)
-  assert.deepEqual(fs.readFileSync(`${macPath}.sha256`, 'utf8'), `${digest(macBuf)}  ${MAC}\n`)
+  assert.doesNotMatch(macText, /(?:\+\d[\d .()-]{6,}\d|\b\d{10,15}\b|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b)/)
+  verifySidecar(macPath)
+
+  const mutantPath = path.join(OUT, `mutant-${MAC}`)
+  const mutantBytes = Buffer.from(macBuf)
+  mutantBytes[Math.floor(mutantBytes.length / 2)] ^= 1
+  fs.writeFileSync(mutantPath, mutantBytes)
+  fs.writeFileSync(`${mutantPath}.sha256`, `${digest(macBuf)}  ${path.basename(mutantPath)}\n`)
+  try {
+    assert.throws(() => verifySidecar(mutantPath))
+  } finally {
+    fs.rmSync(mutantPath, { force: true })
+    fs.rmSync(`${mutantPath}.sha256`, { force: true })
+  }
 
   assert.ok(fs.existsSync(winPath), `missing ${winPath}`)
   const winBuf = fs.readFileSync(winPath)
   const winText = readZip(winBuf).filter((entry) => !entry.name.startsWith('node_modules/')).map((entry) => entry.data.toString('utf8')).join('\n')
   assert.doesNotMatch(winText, /\/Users\/[^\s"']+/)
   assert.doesNotMatch(winText, /\b\d{7,15}@[a-z.]+\b/i)
-  assert.deepEqual(fs.readFileSync(`${winPath}.sha256`, 'utf8'), `${digest(winBuf)}  ${WIN}\n`)
+  assert.doesNotMatch(winText, /(?:\+\d[\d .()-]{6,}\d|\b\d{10,15}\b|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b)/)
+  verifySidecar(winPath)
 
   const ownedWin = listZip(winBuf).filter((name) => !name.startsWith('node_modules/'))
   assert.ok(ownedWin.includes('win/cli.mjs'))
   assert.ok(ownedWin.includes('atomic-auth-state.mjs'))
   assert.ok(ownedWin.every((name) => !/(^|\/)(test|tests|fixtures|dobles)(\/|$)/i.test(name)))
-
-  const corrupted = Buffer.from(macBuf)
-  corrupted[Math.floor(corrupted.length / 2)] ^= 1
-  assert.notEqual(digest(corrupted), digest(macBuf), 'a byte mutation must invalidate the saved digest')
-  assert.notEqual(digest(corrupted), fs.readFileSync(`${macPath}.sha256`, 'utf8').split(/\s+/)[0], 'mutated ZIP must not match its saved .sha256')
 
   const repeatDir = path.join(OUT, 'repeat-build')
   fs.mkdirSync(repeatDir, { recursive: true })

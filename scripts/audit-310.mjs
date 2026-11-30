@@ -11,6 +11,7 @@ const GHSA = 'GHSA-qvv5-jq5g-4cgg'
 const BAILEYS = '@whiskeysockets/baileys'
 const COMMAND = 'npm audit --omit=dev --package-lock-only --json'
 const GHSA_URL = 'https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-qvv5-jq5g-4cgg'
+const CONSULTED_AT = 'consulta manual 29-nov-2026'
 
 function classifyAudit(audit) {
   const stdout = typeof audit === 'string' ? audit : audit?.stdout ?? ''
@@ -54,6 +55,7 @@ function validate(record) {
     problems.push('tree vulnerability total mismatch')
   }
   if (!record.affectedRange || !record.consultedSource?.url || !record.mitigation) problems.push('incomplete advisory evidence')
+  if (record.consultedSource?.consultedAt !== CONSULTED_AT) problems.push('advisory consultation date must be the recorded manual consultation')
   if (record.decision !== classification.decision) problems.push('decision does not match valid npm JSON evidence')
   if (record.audit?.exitCode !== 0 && /sin hallazgos|no vulnerabilities found/i.test(record.conclusion || '')) {
     problems.push('cannot report no findings after npm audit exited non-zero')
@@ -93,8 +95,8 @@ function main() {
     affectedRange: '<6.7.22 (v6); patched release stated by the upstream advisory: 6.7.22',
     consultedSource: {
       url: GHSA_URL,
-      consultedAt: new Date().toISOString(),
-      evidence: 'Upstream GitHub advisory lists affected versions below 6.7.22 and patched version 6.7.22.',
+      consultedAt: CONSULTED_AT,
+      evidence: 'Manual consultation on 29-nov-2026: the upstream GitHub advisory lists affected versions below 6.7.22 and patched version 6.7.22.',
     },
     audit: {
       command: COMMAND,

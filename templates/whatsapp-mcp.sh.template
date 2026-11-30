@@ -9,4 +9,27 @@
 export WA_INBOX_SUFFIX="__INBOX_SUFFIX__"
 export WA_SENDER_NAME="__SENDER_NAME__"
 export WA_TZ="__TZ__"
-cd "__SCRIPTS_DIR__" && exec node mcp-server.mjs
+SCRIPTS_DIR="__SCRIPTS_DIR__"
+MCP_DIR="$SCRIPTS_DIR/mcp"
+SOURCE_MCP_DIR="__CLONE_DIR__/scripts/mcp"
+
+# A 2.x or 3.0.x updater rewrites this launcher but does not know to copy the
+# new isolated MCP package. Migrate it on first launch from the checkout that
+# performed that update; opted-in installs then install the SDK in its package.
+if [ ! -f "$MCP_DIR/mcp-server.mjs" ]; then
+  if [ ! -f "$SOURCE_MCP_DIR/mcp-server.mjs" ]; then
+    echo "WhatsApp MCP update files are missing. Run the connector update, then restart Claude Code." >&2
+    exit 1
+  fi
+  mkdir -p "$MCP_DIR"
+  for file in mcp-server.mjs package.json package-lock.json; do
+    cp "$SOURCE_MCP_DIR/$file" "$MCP_DIR/$file.new"
+    mv -f "$MCP_DIR/$file.new" "$MCP_DIR/$file"
+  done
+fi
+
+if [ ! -f "$MCP_DIR/node_modules/@modelcontextprotocol/sdk/package.json" ]; then
+  (cd "$MCP_DIR" && npm ci --omit=dev)
+fi
+
+cd "$SCRIPTS_DIR" && exec node mcp/mcp-server.mjs

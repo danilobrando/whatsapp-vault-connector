@@ -16,11 +16,29 @@
  * Requires an existing baileys_auth/ session (run sync.mjs first).
  */
 
-import makeWASocket, {
-  useMultiFileAuthState,
-  fetchLatestBaileysVersion,
-  DisconnectReason,
-} from '@whiskeysockets/baileys'
+const baileys = await import('@whiskeysockets/baileys')
+let resolveBaileys
+try {
+  ;({ resolveBaileys } = await import('./lib/baileys-compat.mjs'))
+} catch (err) {
+  if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err
+  resolveBaileys = (namespace) => {
+    const fallback = namespace?.default
+    const read = (name) => namespace?.[name] ?? fallback?.[name] ?? fallback?.default?.[name]
+    const resolved = {
+      makeWASocket: namespace?.makeWASocket ?? (typeof fallback === 'function' ? fallback : fallback?.makeWASocket),
+      useMultiFileAuthState: read('useMultiFileAuthState'),
+      fetchLatestBaileysVersion: read('fetchLatestBaileysVersion'),
+      DisconnectReason: read('DisconnectReason'),
+    }
+    for (const name of ['makeWASocket', 'useMultiFileAuthState', 'fetchLatestBaileysVersion']) {
+      if (typeof resolved[name] !== 'function') throw new Error(`Baileys ${name} export not found — incompatible version?`)
+    }
+    if (!resolved.DisconnectReason || typeof resolved.DisconnectReason !== 'object') throw new Error('Baileys DisconnectReason export not found — incompatible version?')
+    return resolved
+  }
+}
+const { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason } = resolveBaileys(baileys)
 import pino from 'pino'
 import fs from 'fs'
 import path from 'path'

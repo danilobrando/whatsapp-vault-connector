@@ -13,15 +13,37 @@
  * to your Obsidian vault. Re-runs are incremental — only new messages.
  *
  * Usage:
- *   cd scripts/whatsapp && npm ci --omit=dev --omit=optional
+ *   cd scripts/whatsapp && npm ci --omit=dev
  *   node sync.mjs
  *   node sync.mjs --groups   # include group chats
  *
  * Session is saved in baileys_auth/ — no re-scan on subsequent runs.
  */
 
-import * as baileys from '@whiskeysockets/baileys'
-import { resolveBaileys } from './lib/baileys-compat.mjs'
+const baileys = await import('@whiskeysockets/baileys')
+let resolveBaileys
+try {
+  ;({ resolveBaileys } = await import('./lib/baileys-compat.mjs'))
+} catch (err) {
+  // Older clone-based updaters replace sync.mjs before they know to copy lib/.
+  if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err
+  resolveBaileys = (namespace) => {
+    const fallback = namespace?.default
+    const read = (name) => namespace?.[name] ?? fallback?.[name] ?? fallback?.default?.[name]
+    const resolved = {
+      makeWASocket: namespace?.makeWASocket ?? (typeof fallback === 'function' ? fallback : fallback?.makeWASocket),
+      useMultiFileAuthState: read('useMultiFileAuthState'),
+      fetchLatestBaileysVersion: read('fetchLatestBaileysVersion'),
+      DisconnectReason: read('DisconnectReason'),
+      isJidGroup: read('isJidGroup'),
+    }
+    for (const name of ['makeWASocket', 'useMultiFileAuthState', 'fetchLatestBaileysVersion', 'isJidGroup']) {
+      if (typeof resolved[name] !== 'function') throw new Error(`Baileys ${name} export not found — incompatible version?`)
+    }
+    if (!resolved.DisconnectReason || typeof resolved.DisconnectReason !== 'object') throw new Error('Baileys DisconnectReason export not found — incompatible version?')
+    return resolved
+  }
+}
 import qrcodeTerminal from 'qrcode-terminal'
 import pino from 'pino'
 import fs from 'fs'

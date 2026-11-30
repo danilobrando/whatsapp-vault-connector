@@ -12,13 +12,15 @@ const helpers = {
   fetchLatestBaileysVersion: () => 'version',
   DisconnectReason: { loggedOut: 401 },
   isJidGroup: () => true,
+  isJidStatusBroadcast: () => false,
+  downloadMediaMessage: () => 'media',
 }
 
 test('resolves 6.7 default factory and named helpers', () => {
   const factory = () => 'socket'
-  const resolved = resolveBaileys({ ...helpers, default: factory })
+  const resolved = resolveBaileys({ ...helpers, makeWASocket: factory, default: factory })
   assert.equal(resolved.makeWASocket, factory)
-  for (const name of ['useMultiFileAuthState', 'fetchLatestBaileysVersion', 'DisconnectReason', 'isJidGroup']) {
+  for (const name of ['useMultiFileAuthState', 'fetchLatestBaileysVersion', 'DisconnectReason', 'isJidGroup', 'isJidStatusBroadcast', 'downloadMediaMessage']) {
     assert.equal(resolved[name], helpers[name])
   }
 })
@@ -27,18 +29,39 @@ test('resolves 6.17 named factory and nested namespace exports', () => {
   const factory = () => 'socket'
   const resolved = resolveBaileys({ makeWASocket: factory, default: { default: { default: () => 'namespace', ...helpers } } })
   assert.equal(resolved.makeWASocket, factory)
-  for (const name of ['useMultiFileAuthState', 'fetchLatestBaileysVersion', 'DisconnectReason', 'isJidGroup']) {
+  for (const name of ['useMultiFileAuthState', 'fetchLatestBaileysVersion', 'DisconnectReason', 'isJidGroup', 'isJidStatusBroadcast', 'downloadMediaMessage']) {
     assert.equal(resolved[name], helpers[name])
+  }
+})
+
+test('rejects a Baileys shape without the status-broadcast helper the daemon calls', () => {
+  const { isJidStatusBroadcast, ...missing } = helpers
+  assert.throws(() => resolveBaileys({ ...missing, default: () => 'socket' }), /isJidStatusBroadcast export not found/)
+})
+
+test('resolves the installed Baileys package when node_modules is present', async () => {
+  const installed = path.join(ROOT, 'scripts/node_modules/@whiskeysockets/baileys/package.json')
+  if (!fs.existsSync(installed)) return
+  const real = await import('@whiskeysockets/baileys')
+  const resolved = resolveBaileys(real)
+  for (const name of ['makeWASocket', 'useMultiFileAuthState', 'fetchLatestBaileysVersion', 'DisconnectReason', 'isJidGroup', 'isJidStatusBroadcast', 'downloadMediaMessage']) {
+    assert.ok(resolved[name], `${name} from installed Baileys`)
   }
 })
 
 test('sync and daemon both use the shared resolver; sync has no default factory import', () => {
   const sync = fs.readFileSync(path.join(ROOT, 'scripts/sync.mjs'), 'utf8')
   const daemon = fs.readFileSync(path.join(ROOT, 'scripts/daemon.mjs'), 'utf8')
-  assert.match(sync, /import \* as baileys from '@whiskeysockets\/baileys'/)
-  assert.match(sync, /import \{ resolveBaileys \} from '\.\/lib\/baileys-compat\.mjs'/)
+  assert.match(sync, /await import\('@whiskeysockets\/baileys'\)/)
+  assert.match(sync, /await import\('\.\/lib\/baileys-compat\.mjs'\)/)
   assert.doesNotMatch(sync, /import\s+makeWASocket\s*,/)
-  assert.match(daemon, /import \{ resolveBaileys \} from '\.\/lib\/baileys-compat\.mjs'/)
+  assert.match(daemon, /await import\('@whiskeysockets\/baileys'\)/)
+  assert.match(daemon, /await import\('\.\/lib\/baileys-compat\.mjs'\)/)
+  for (const file of ['send.mjs', 'send-document.mjs', 'download_wa_photo.mjs']) {
+    const source = fs.readFileSync(path.join(ROOT, 'scripts', file), 'utf8')
+    assert.match(source, /await import\('\.\/lib\/baileys-compat\.mjs'\)/, file)
+    assert.doesNotMatch(source, /import makeWASocket\s*,/, file)
+  }
 })
 
 test('manifest and lock retain the exact Baileys pin', () => {
@@ -52,6 +75,8 @@ test('manifest and lock retain the exact Baileys pin', () => {
 test('audit dossier validation catches omitted GHSA, false no-afecta, and false-clean claims', () => {
   const dossier = JSON.parse(fs.readFileSync(path.join(ROOT, 'release-notes/audit-3.1.0.json'), 'utf8'))
   assert.deepEqual(validateAuditDossier(dossier), [])
+  assert.equal(dossier.consultedSource.consultedAt, 'consulta manual 29-nov-2026')
+  assert.ok(validateAuditDossier({ ...dossier, consultedSource: { ...dossier.consultedSource, consultedAt: new Date().toISOString() } }).includes('advisory consultation date must be the recorded manual consultation'))
   assert.deepEqual(validateAuditDossier({ ...dossier, advisory: 'omitted' }).some((p) => p.includes('missing GHSA')), true)
   const falseNoAfecta = {
     ...dossier,

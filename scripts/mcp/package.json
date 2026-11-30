@@ -1,0 +1,11 @@
+{
+  "name": "whatsapp-vault-connector-mcp",
+  "version": "3.1.0",
+  "private": true,
+  "description": "Optional MCP server dependency for the WhatsApp vault connector (installed only when MCP is chosen).",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  }
+}

@@ -34,7 +34,7 @@ third-party phone numbers in every commit and had to be deleted outright. Use
 ## Before opening a PR
 
 ```bash
-node --check scripts/daemon.mjs && node --check scripts/mcp-server.mjs \
+node --check scripts/daemon.mjs && node --check scripts/mcp/mcp-server.mjs \
   && node --check scripts/sync.mjs
 python3 -m py_compile scripts/wa-fix.py
 bash -n scripts/wa-watchdog.sh install.sh update.sh

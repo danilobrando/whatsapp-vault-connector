@@ -12,8 +12,8 @@
   "affectedRange": "<6.7.22 (v6); patched release stated by the upstream advisory: 6.7.22",
   "consultedSource": {
     "url": "https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-qvv5-jq5g-4cgg",
-    "consultedAt": "2026-11-30T02:09:48.970Z",
-    "evidence": "Upstream GitHub advisory lists affected versions below 6.7.22 and patched version 6.7.22."
+    "consultedAt": "consulta manual 29-nov-2026",
+    "evidence": "Manual consultation on 29-nov-2026: the upstream GitHub advisory lists affected versions below 6.7.22 and patched version 6.7.22."
   },
   "audit": {
     "command": "npm audit --omit=dev --package-lock-only --json",

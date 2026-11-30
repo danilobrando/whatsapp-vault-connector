@@ -6,9 +6,10 @@ import { fileURLToPath } from 'node:url'
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const COPY_FILES = [
-  'daemon.mjs', 'sync.mjs', 'mcp-server.mjs', 'send.mjs', 'send-document.mjs',
+  'daemon.mjs', 'sync.mjs', 'send.mjs', 'send-document.mjs',
   'download_wa_photo.mjs', 'atomic-auth-state.mjs', 'wa-fix.py', 'wa-watchdog.sh',
   'run-daemon.sh', 'package.json', 'package-lock.json', 'lib/baileys-compat.mjs',
+  'mcp/mcp-server.mjs', 'mcp/package.json', 'mcp/package-lock.json',
 ]
 
 const escapeXml = (value) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
@@ -16,7 +17,11 @@ const plist = (scriptsDir, env = {}) => `<?xml version="1.0" encoding="UTF-8"?>\
 
 function putStub(bin, name) {
   const file = path.join(bin, name)
-  fs.writeFileSync(file, '#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$STUB_LOG"\nexit 0\n', { mode: 0o755 })
+  let body = '#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$STUB_LOG"\n'
+  if (name === 'npm') body += 'if [ "${STUB_NPM_FAIL:-0}" = 1 ]; then exit 1; fi\nif [ "${1:-}" = ci ]; then mkdir -p node_modules; printf "synthetic dependency install\\n" > node_modules/.stub-installed; case "$PWD" in */mcp|*/stage-mcp) mkdir -p node_modules/@modelcontextprotocol/sdk; printf \'{\\"version\\":\\"1.32.2\\"}\\n\' > node_modules/@modelcontextprotocol/sdk/package.json ;; esac; fi\n'
+  if (name === 'cp') body += 'for arg in "$@"; do case "$arg" in *"${STUB_CP_FAIL_MATCH:-never}"*) if [ -n "${STUB_CP_FAIL_MATCH:-}" ] && grep -q "launchctl unload" "$STUB_LOG"; then printf "cp injected failure\\n" >> "$STUB_LOG"; exit 1; fi ;; esac; done\nexec /bin/cp "$@"\n'
+  else body += 'exit 0\n'
+  fs.writeFileSync(file, body, { mode: 0o755 })
 }
 
 export function createUpdateFixture({ mcp = 'false' } = {}) {
@@ -56,14 +61,24 @@ export function createUpdateFixture({ mcp = 'false' } = {}) {
   fs.chmodSync(installScript, 0o755)
   fs.writeFileSync(path.join(scriptsDir, '.mcp-enabled'), `${mcp}\n`)
   fs.writeFileSync(path.join(scriptsDir, 'package-lock.json'), '{"old-lock":true}\n')
+  fs.writeFileSync(path.join(scriptsDir, 'package.json'), '{"name":"old-install","version":"3.0.1"}\n')
+  fs.mkdirSync(path.join(scriptsDir, 'node_modules/@whiskeysockets/baileys'), { recursive: true })
+  fs.writeFileSync(path.join(scriptsDir, 'node_modules/@whiskeysockets/baileys/package.json'), '{"version":"6.7.24"}\n')
+  fs.writeFileSync(path.join(scriptsDir, 'node_modules/old-module.txt'), 'old dependencies stay until commit\n')
+  fs.writeFileSync(path.join(scriptsDir, 'node_modules/.keep'), 'original live node_modules\n')
+  if (mcp === 'true') {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true })
+    fs.writeFileSync(path.join(home, '.claude/whatsapp-mcp.sh'), '# legacy MCP launcher\n')
+    fs.writeFileSync(path.join(home, '.mcp.json'), `${JSON.stringify({ mcpServers: { other: { command: 'keep-me' }, whatsapp: { command: 'bash', args: [path.join(home, '.claude/whatsapp-mcp.sh')] } } })}\n`)
+  }
 
   const auth = path.join(scriptsDir, 'baileys_auth')
   fs.mkdirSync(path.join(auth, 'nested'), { recursive: true })
-  fs.writeFileSync(path.join(auth, 'creds.json'), '{"synthetic":"S3-0963-auth-only"}\n')
+  fs.writeFileSync(path.join(auth, 'creds.json'), '{"synthetic":"S3-0963-auth-only","registered":true}\n')
   fs.writeFileSync(path.join(auth, 'nested', 'app-state.json'), 'synthetic-app-state-bytes\n')
   fs.writeFileSync(path.join(auth, 'nested', 'pre-key-1.json'), 'synthetic-pre-key-bytes\n')
 
-  for (const name of ['launchctl', 'npm', 'git', 'sleep']) putStub(stubBin, name)
+  for (const name of ['launchctl', 'npm', 'git', 'sleep', 'cp']) putStub(stubBin, name)
   fs.writeFileSync(log, '')
   const env = {
     ...process.env,
@@ -77,7 +92,7 @@ export function createUpdateFixture({ mcp = 'false' } = {}) {
 }
 
 export function assertIsolatedDoubles(fixture) {
-  for (const name of ['launchctl', 'npm', 'git', 'sleep']) {
+  for (const name of ['launchctl', 'npm', 'git', 'sleep', 'cp']) {
     const found = spawnSync('/bin/sh', ['-c', `command -v ${name}`], { env: fixture.env, encoding: 'utf8' })
     if (found.status !== 0 || found.stdout.trim() !== path.join(fixture.stubBin, name)) {
       throw new Error(`isolation preflight: ${name} double missing from PATH; update.sh was not run`)

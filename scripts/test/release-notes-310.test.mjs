@@ -33,12 +33,18 @@ test('bilingual notes are drafts and match real packages, advisory evidence and 
   assert.match(en, /0 tree advisories/)
   assert.match(es, /Baileys `6\.7\.24` queda fuera del rango afectado/)
   assert.match(en, /Baileys `6\.7\.24` is outside the affected range/)
-  assert.match(es, /SDK MCP opcional sube de `1\.29\.0` a `1\.32\.2`/)
-  assert.match(en, /optional MCP SDK moves from `1\.29\.0` to `1\.32\.2`/)
+  assert.match(es, /SDK MCP `1\.32\.2` vive en `scripts\/mcp\/?`/)
+  assert.match(en, /MCP SDK `1\.32\.2` lives in `scripts\/mcp\/?`/)
   assert.match(es, /6\.17\.x[\s\S]*6\.7\.24/)
   assert.match(en, /6\.17\.x[\s\S]*6\.7\.24/)
-  assert.match(es, /14d2c33e814c133b664ce99bbfdec79bd0c7d7ba0beec38de368329606a19606/)
-  assert.match(en, /14d2c33e814c133b664ce99bbfdec79bd0c7d7ba0beec38de368329606a19606/)
+  assert.match(es, /todas las instalaciones 2\.11\.x y 2\.12\.x/)
+  assert.match(en, /all 2\.11\.x and 2\.12\.x installs/)
+  assert.match(es, /--allow-baileys-downgrade/)
+  assert.match(en, /--allow-baileys-downgrade/)
+  assert.match(es, /node_modules` a `node_modules\.prev`/)
+  assert.match(en, /node_modules` to `node_modules\.prev`/)
+  assert.match(es, /consulta manual 29-nov-2026/)
+  assert.match(en, /consulta manual 29-nov-2026/)
   assert.match(review, /Push a `main`[\s\S]*release de GitHub/)
   assert.match(review, /segundo sí/)
   assert.match(review, /migrate-jids\.py/)
@@ -47,12 +53,14 @@ test('bilingual notes are drafts and match real packages, advisory evidence and 
   for (const note of [es, en, review]) {
     assert.doesNotMatch(note, /\/Users\/[^\s"']+/)
     assert.doesNotMatch(note, /\b\d{7,15}@[a-z.]+\b/i)
+    assert.doesNotMatch(note, /(?:\+\d[\d .()-]{6,}\d|\b\d{10,15}\b|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b)/)
   }
   const audit = JSON.parse(fs.readFileSync(path.join(ROOT, 'release-notes/audit-3.1.0.json'), 'utf8'))
   assert.equal(audit.advisory, 'GHSA-qvv5-jq5g-4cgg')
   assert.equal(audit.decision, 'no afecta')
   assert.equal(audit.audit.jsonValid, true)
   assert.equal(audit.audit.treeVulnerabilityCount, 0)
+  assert.equal(audit.consultedSource.consultedAt, 'consulta manual 29-nov-2026')
 
   const hashes = []
   for (const name of packages) {

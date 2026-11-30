@@ -10,7 +10,7 @@ By [Danny Bravo](https://github.com/danilobrando) · MIT · **v3.1.0 — Mac and
    your phone ──QR──▶ ┌─────────────────────────────────────────┐
                       │  daemon.mjs   (Baileys, always running) │
    contacts ─────────▶│    ├── writes ──▶ vault/…/whatsapp-inbox/*.md
-                      │    └── IPC ◀───── mcp-server.mjs ◀── Claude Code
+                      │    └── IPC ◀───── mcp/mcp-server.mjs ◀── Claude Code
                       └───────────────┬─────────────────────────┘
                                       │ heartbeat + inbound signal
                       ┌───────────────▼─────────────────────────┐
@@ -166,11 +166,23 @@ bash "<vault>/connectors/whatsapp/update.sh"
 ```
 
 It uses the checkout registered at install, preserves your settings and MCP
-choice, and runs `npm ci` from the lockfile if dependencies change. For the
+choice, and prepares `npm ci` from the lockfiles before replacing the running
+programs. A backup of the previous `node_modules` is kept as `node_modules.prev`.
+For the
 first update from a Mac ZIP, run that ZIP's `update.sh`; for later ZIP updates,
 extract the new package and run the installed updater with
-`--source "/path/to/extracted/package"`. If no source is available, it stops
-before changing the installation and explains how to recover.
+`--source "/path/to/extracted/package"`. A one-off `--source` does not replace an
+existing registered checkout; the updater warns if the source package version
+does not advance. ZIP users should pass each new extraction explicitly. If no
+source is available, it stops before changing the installation and explains
+how to recover.
+
+All 2.11.x and 2.12.x installs have Baileys 6.17.x, which is newer than this
+release's pinned 6.7.24. The updater pauses before changing the installation.
+After reviewing the open session compatibility risk, continue with
+`--allow-baileys-downgrade`; it first makes a private `baileys_auth_backup_*`
+copy. A fresh QR may still be required, so test this transition on a test
+account before recommending it to others.
 
 ## Windows 10/11 (read-only)
 
@@ -208,7 +220,8 @@ Windows production dependencies and build its read-only package:
 
 ```bash
 node scripts/build-mac.mjs --out ../out
-cd scripts && npm ci --omit=dev --omit=optional
+cd scripts && npm ci --omit=dev
+cd mcp && npm ci --omit=dev  # only when MCP support is enabled
 node build-win-readonly.mjs --out ../out
 node check-readonly.mjs ../out/whatsapp-vault-connector-v3.1.0-win-x64.zip
 node --test test/build-win.test.mjs test/check-readonly.test.mjs
@@ -343,7 +356,8 @@ phone, `3` aborted, `4` hard error.
 ├── .gitignore                                    # excludes runtime state
 ├── scripts/                                      # connector source code
 │   ├── daemon.mjs                                # long-running Baileys process
-│   ├── mcp-server.mjs                            # MCP tools for Claude Code
+│   ├── mcp/mcp-server.mjs                        # MCP tools for Claude Code
+│   ├── mcp/package.json + package-lock.json      # isolated, opt-in MCP SDK
 │   ├── sync.mjs                                  # one-shot QR pairing + history export
 │   ├── send.mjs / send-document.mjs              # standalone send helpers
 │   ├── download_wa_photo.mjs                     # contact photo helper
@@ -353,7 +367,7 @@ phone, `3` aborted, `4` hard error.
 │   ├── gen-docs.py                               # regenerates the check table
 │   ├── hooks/pre-commit                          # blocks real numbers from commits
 │   ├── run-daemon.sh                             # launchd entry point (rotates logs)
-│   └── package.json                              # Baileys dep, MCP SDK
+│   └── package.json                              # Baileys and runtime deps
 └── templates/                                    # placeholders substituted at install
     ├── whatsapp-daemon.plist.template
     ├── whatsapp-watchdog.plist.template

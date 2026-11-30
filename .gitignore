@@ -16,6 +16,10 @@ scripts/audit-*.jsonl
 
 # Node
 scripts/node_modules/
+scripts/node_modules.prev/
+scripts/mcp/node_modules/
+scripts/mcp/node_modules.prev/
+scripts/.update-txn.*/
 
 # Python
 __pycache__/

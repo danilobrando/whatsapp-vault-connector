@@ -17,8 +17,33 @@
  * com.whatsapp-connector.daemon).
  */
 
-import * as baileys from '@whiskeysockets/baileys'
-import { resolveBaileys } from './lib/baileys-compat.mjs'
+const baileys = await import('@whiskeysockets/baileys')
+let resolveBaileys
+try {
+  ;({ resolveBaileys } = await import('./lib/baileys-compat.mjs'))
+} catch (err) {
+  // Older clone-based updaters replace daemon.mjs before they know to copy lib/.
+  // Keep this local resolver until the installed updater has made the transition.
+  if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err
+  resolveBaileys = (namespace) => {
+    const fallback = namespace?.default
+    const read = (name) => namespace?.[name] ?? fallback?.[name] ?? fallback?.default?.[name]
+    const resolved = {
+      makeWASocket: namespace?.makeWASocket ?? (typeof fallback === 'function' ? fallback : fallback?.makeWASocket),
+      useMultiFileAuthState: read('useMultiFileAuthState'),
+      fetchLatestBaileysVersion: read('fetchLatestBaileysVersion'),
+      DisconnectReason: read('DisconnectReason'),
+      isJidGroup: read('isJidGroup'),
+      isJidStatusBroadcast: read('isJidStatusBroadcast'),
+      isJidNewsletter: read('isJidNewsletter'),
+    }
+    for (const name of ['makeWASocket', 'useMultiFileAuthState', 'fetchLatestBaileysVersion', 'isJidGroup', 'isJidStatusBroadcast']) {
+      if (typeof resolved[name] !== 'function') throw new Error(`Baileys ${name} export not found — incompatible version?`)
+    }
+    if (!resolved.DisconnectReason || typeof resolved.DisconnectReason !== 'object') throw new Error('Baileys DisconnectReason export not found — incompatible version?')
+    return resolved
+  }
+}
 const {
   makeWASocket,
   useMultiFileAuthState,
@@ -1457,8 +1482,10 @@ async function main() {
   logger.info({ pid: process.pid }, 'Daemon started')
 }
 
-main().catch((err) => {
-  logger.fatal({ err }, 'Fatal error')
-  releaseLock()
-  process.exit(1)
-})
+if (process.env.WA_DAEMON_IMPORT_ONLY !== '1') {
+  main().catch((err) => {
+    logger.fatal({ err }, 'Fatal error')
+    releaseLock()
+    process.exit(1)
+  })
+}

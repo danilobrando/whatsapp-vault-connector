@@ -104,13 +104,25 @@ LAUNCHD_LABEL_WATCHDOG="${WHATSAPP_WATCHDOG_LABEL:-com.whatsapp-connector.watchd
 SCRIPTS_DIR="$VAULT_ROOT/connectors/whatsapp"
 
 echo
-echo "Choose how Claude Code connects to this installation:"
-echo "  MCP enables WhatsApp tools in Claude Code and installs its optional SDK."
-read -p "Install MCP support? [y/N] " MCP_CHOICE
-case "${MCP_CHOICE:-N}" in
-  [yY]*) MCP_ENABLED=true ;;
-  *) MCP_ENABLED=false ;;
-esac
+if [ "${WA_MCP+x}" = x ]; then
+  case "$WA_MCP" in
+    true|false) MCP_ENABLED="$WA_MCP" ;;
+    *) err "WA_MCP must be exactly true or false."; exit 2 ;;
+  esac
+else
+  echo "Choose how Claude Code connects to this installation:"
+  echo "  MCP enables WhatsApp tools in Claude Code and installs its isolated SDK."
+  if [ -t 0 ]; then
+    read -p "Install MCP support? [y/N] " MCP_CHOICE
+    case "${MCP_CHOICE:-N}" in
+      [yY]*) MCP_ENABLED=true ;;
+      *) MCP_ENABLED=false ;;
+    esac
+  else
+    # Keep older installers that pipe a single Y for Continue working.
+    MCP_ENABLED=false
+  fi
+fi
 
 say ""
 say "About to install with:"
@@ -135,7 +147,14 @@ ok "Previous launchd jobs unloaded (if any existed)."
 
 bold "Step 4/12: Copying scripts into vault"
 mkdir -p "$SCRIPTS_DIR/logs"
-cp -R "$PKG_DIR/scripts/"* "$SCRIPTS_DIR/"
+for file in daemon.mjs sync.mjs send.mjs send-document.mjs download_wa_photo.mjs \
+  atomic-auth-state.mjs wa-fix.py wa-watchdog.sh run-daemon.sh package.json package-lock.json; do
+  cp "$PKG_DIR/scripts/$file" "$SCRIPTS_DIR/$file"
+done
+mkdir -p "$SCRIPTS_DIR/lib" "$SCRIPTS_DIR/mcp"
+cp "$PKG_DIR/scripts/lib/baileys-compat.mjs" "$SCRIPTS_DIR/lib/baileys-compat.mjs"
+cp "$PKG_DIR/scripts/mcp/mcp-server.mjs" "$SCRIPTS_DIR/mcp/mcp-server.mjs"
+cp "$PKG_DIR/scripts/mcp/package.json" "$PKG_DIR/scripts/mcp/package-lock.json" "$SCRIPTS_DIR/mcp/"
 mkdir -p "$SCRIPTS_DIR/templates"
 cp -R "$PKG_DIR/templates/"* "$SCRIPTS_DIR/templates/"
 cp "$PKG_DIR/update.sh" "$SCRIPTS_DIR/update.sh"
@@ -178,19 +197,20 @@ baileys_store.json
 wa-fix.log.jsonl
 logs/
 node_modules/
+node_modules.prev/
+.update-txn.*/
 IGNORE
 # Keep it out of iCloud Drive as well (Apple honours a .nosync suffix only on
 # directories, so this is best-effort; the README explains the manual step).
 touch "$SCRIPTS_DIR/.nosync" 2>/dev/null || true
 ok "Wrote $SCRIPTS_DIR/.gitignore (keeps your WhatsApp keys out of your vault's git history)"
 
-if [ "$MCP_ENABLED" = true ]; then
   (cd "$SCRIPTS_DIR" && npm ci --omit=dev) || {
     err "npm ci failed. Check network and re-run installer."
     exit 1
   }
-else
-  (cd "$SCRIPTS_DIR" && npm ci --omit=dev --omit=optional) || {
+if [ "$MCP_ENABLED" = true ]; then
+  (cd "$SCRIPTS_DIR/mcp" && npm ci --omit=dev) || {
     err "npm ci failed. Check network and re-run installer."
     exit 1
   }

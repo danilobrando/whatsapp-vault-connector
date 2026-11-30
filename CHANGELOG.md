@@ -10,10 +10,11 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 ### Added
 - One release line for macOS and Windows, deterministic Mac and read-only Windows ZIPs, and a shared Baileys 6.7/6.17 export resolver.
 - Optional MCP installation and source-aware in-place updates that preserve authentication state.
+- Transactional upgrades with rollback, an explicit Baileys downgrade guard, compatibility with older clone updaters, and a separate MCP package.
 
 ### Changed
 - Pin Baileys to 6.7.24 across both packages. Existing credentials made with 6.17.x still need a manual test before recommending an update.
-- Upgrade the optional MCP SDK from 1.29.0 to 1.32.2; the lockfile also updates transitive dependencies including proxy-addr, follow-redirects, zod, body-parser, qs, and hono.
+- Move the MCP SDK to its own opt-in lockfile at 1.32.2; default installs retain platform optional dependencies such as sharp.
 
 ## [3.0.1] — 2026-10-13
 

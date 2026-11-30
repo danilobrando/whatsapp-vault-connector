@@ -11,7 +11,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPTS = path.join(ROOT, 'scripts')
 const SCRIPT_FILES = [
   'daemon.mjs', 'sync.mjs', 'lib/baileys-compat.mjs', 'send.mjs', 'send-document.mjs',
-  'mcp-server.mjs', 'download_wa_photo.mjs', 'atomic-auth-state.mjs', 'wa-fix.py',
+  'mcp/mcp-server.mjs', 'mcp/package.json', 'mcp/package-lock.json',
+  'download_wa_photo.mjs', 'atomic-auth-state.mjs', 'wa-fix.py',
   'wa-watchdog.sh', 'run-daemon.sh', 'package.json', 'package-lock.json',
 ]
 const ROOT_FILES = ['install.sh', 'update.sh', 'LICENSE', 'THIRD-PARTY-LICENSES.md', 'README.md']

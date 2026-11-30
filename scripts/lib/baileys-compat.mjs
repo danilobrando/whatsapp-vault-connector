@@ -16,9 +16,10 @@ export function resolveBaileys(namespace) {
     isJidGroup: read('isJidGroup'),
     isJidStatusBroadcast: read('isJidStatusBroadcast'),
     isJidNewsletter: read('isJidNewsletter'),
+    downloadMediaMessage: read('downloadMediaMessage'),
   }
 
-  for (const name of ['makeWASocket', 'useMultiFileAuthState', 'fetchLatestBaileysVersion', 'isJidGroup']) {
+  for (const name of ['makeWASocket', 'useMultiFileAuthState', 'fetchLatestBaileysVersion', 'isJidGroup', 'isJidStatusBroadcast']) {
     if (typeof resolved[name] !== 'function') {
       throw new Error(`Baileys ${name} export not found — incompatible version?`)
     }

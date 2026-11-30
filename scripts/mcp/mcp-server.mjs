@@ -30,8 +30,9 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 
 const __dir = path.dirname(fileURLToPath(import.meta.url))
-// Standard install path: <vault>/connectors/whatsapp/  (this file lives 2 dirs deep)
-const VAULT_ROOT = process.env.VAULT_ROOT || path.resolve(__dir, '..', '..')
+const SCRIPTS_DIR = path.resolve(__dir, '..')
+// Standard install path: <vault>/connectors/whatsapp/ (mcp/ is below scripts/).
+const VAULT_ROOT = process.env.VAULT_ROOT || path.resolve(SCRIPTS_DIR, '..', '..')
 // Escape a string for safe use inside a RegExp (the inbox suffix is user-set).
 function escapeRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }
 
@@ -39,7 +40,7 @@ const WA_INBOX = process.env.WA_INBOX_PATH || path.join(VAULT_ROOT, '⚙️ Meta
 // Resolve the daemon socket. It moved out of /tmp (mode 1777, reachable by
 // every process on the machine) into a 0700 run directory beside the daemon.
 // The legacy path stays as a fallback so a half-updated install still works.
-const __sockDir = path.dirname(fileURLToPath(import.meta.url))
+const __sockDir = SCRIPTS_DIR
 const SOCKET_PATH = process.env.WA_SOCKET_PATH
   || [path.join(__sockDir, '.run', 'daemon.sock'), '/tmp/whatsapp-daemon.sock']
      .find(p => { try { return fs.existsSync(p) } catch { return false } })
