@@ -15,6 +15,9 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 
 ## [3.0.1] — 2026-10-13
 
+### Corregido
+- Dos instalaciones en la misma Mac (por ejemplo una cuenta personal y una de soporte) ya no actúan sobre el daemon de la otra. `wa-fix` (doctor, fix, repair y el gancho de inicio de sesión) y el watchdog aceptan un PID solo si ejecuta `daemon.mjs` desde la carpeta de esa instalación, nunca por el nombre del proceso.
+
 ### Corregido — solo Windows
 - Corrige un comentario que hacía que el verificador de System 3 rechazara el artefacto; sin cambios de comportamiento.
 

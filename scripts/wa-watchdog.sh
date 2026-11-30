@@ -138,13 +138,20 @@ fi
 # ── Job 1: liveness ──────────────────────────────────────────────────────────
 KICKED=0
 REASON="ok"
+# A PID is this install's daemon only if it runs daemon.mjs from THIS scripts
+# dir (launchd sets WorkingDirectory). Several installs can share a Mac; a
+# name-only match let one install's watchdog SIGTERM the other's daemon.
+SELF_DIR="$(cd "$SCRIPT_DIR" && pwd -P)"
+is_our_daemon() {
+  local p="$1" cwd
+  [ -n "$p" ] || return 1
+  ps -p "$p" -o command= 2>/dev/null | grep -q "daemon.mjs" || return 1
+  cwd="$(lsof -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+  [ -n "$cwd" ] && [ "$(cd "$cwd" 2>/dev/null && pwd -P)" = "$SELF_DIR" ]
+}
 PID="$(cat "$LOCK_FILE" 2>/dev/null || true)"
-# Validate the lock PID actually is our daemon. `pgrep -f daemon.mjs` matches
-# any command line containing that string — an editor, a grep, this script.
-if [ -n "$PID" ] && ! ps -p "$PID" -o command= 2>/dev/null | grep -q "daemon.mjs"; then
-  PID=""
-fi
-[ -z "$PID" ] && PID="$(pgrep -x node 2>/dev/null | while read -r p; do ps -p "$p" -o command= | grep -q "daemon.mjs" && echo "$p" && break; done)"
+is_our_daemon "$PID" || PID=""
+[ -z "$PID" ] && PID="$(pgrep -f daemon.mjs 2>/dev/null | while read -r p; do is_our_daemon "$p" && echo "$p" && break; done)"
 
 restart_daemon() {
   if [ "$KICKSTARTS_24H" -ge "$KICKSTART_BREAKER" ]; then

@@ -18,6 +18,9 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 
 ## [3.0.1] — 2026-10-13
 
+### Fixed
+- Two installs on one Mac (for example a personal and a support account) no longer act on each other's daemon: `wa-fix` (doctor, fix, repair, the session-start hook) and the watchdog accept a PID only if it runs `daemon.mjs` from that install's own directory, never by process name alone.
+
 ### Fixed — Windows only
 - Corrected a comment that caused the System 3 verifier to reject the artifact; no behavior changes.
 

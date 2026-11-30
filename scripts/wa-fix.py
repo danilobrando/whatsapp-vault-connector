@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -140,17 +141,84 @@ class CheckResult:
         self.fix_manual = fix_manual
 
 
-def _daemon_pid() -> int | None:
-    """Return daemon PID if running, else None."""
+def _pid_cwd(pid: int) -> Path | None:
+    """Real working directory of a process, or None if it cannot be read."""
     try:
         out = subprocess.run(
-            ["pgrep", "-f", "daemon.mjs"],
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
             capture_output=True, text=True, timeout=5,
         )
-        if out.returncode == 0:
-            return int(out.stdout.strip().split("\n")[0])
+        for line in out.stdout.splitlines():
+            if line.startswith("n"):
+                return Path(line[1:]).resolve()
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
+    return None
+
+
+def _is_our_daemon(pid: int) -> bool:
+    """True only for a daemon.mjs process running from THIS install.
+
+    Several installs can share a Mac (a personal account and a support
+    account, each with its own LaunchAgent label and vault). Matching on the
+    process name alone made one install's doctor/fix/repair report, kill or
+    restart the other install's daemon. The daemon runs with WorkingDirectory
+    set to its scripts dir (launchd plist), so its cwd identifies the install.
+    """
+    try:
+        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if "daemon.mjs" not in cmd:
+        return False
+    cwd = _pid_cwd(pid)
+    return cwd is not None and cwd == SCRIPT_DIR.resolve()
+
+
+def _launchd_pid() -> int | None:
+    """PID launchd reports for this install's own label, if any."""
+    try:
+        out = subprocess.run(["launchctl", "list", DAEMON_LABEL],
+                             capture_output=True, text=True, timeout=5)
+        if out.returncode == 0:
+            m = re.search(r'"PID"\s*=\s*(\d+)', out.stdout)
+            if m:
+                return int(m.group(1))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return None
+
+
+def _daemon_pid() -> int | None:
+    """Return THIS install's daemon PID if running, else None.
+
+    Order: the install's own lock file, then launchd's PID for this install's
+    label, then any daemon.mjs process whose working directory is this
+    install. A daemon.mjs belonging to another install is never returned.
+    """
+    candidates: list[int] = []
+    try:
+        candidates.append(int(LOCK_FILE.read_text().strip()))
+    except (OSError, ValueError):
+        pass
+    lp = _launchd_pid()
+    if lp is not None:
+        candidates.append(lp)
+    try:
+        out = subprocess.run(["pgrep", "-f", "daemon.mjs"],
+                             capture_output=True, text=True, timeout=5)
+        if out.returncode == 0:
+            candidates += [int(x) for x in out.stdout.split()]
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    seen: set[int] = set()
+    for pid in candidates:
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if _is_our_daemon(pid):
+            return pid
     return None
 
 
@@ -544,7 +612,7 @@ def run_checks() -> list[CheckResult]:
                 if pid is None or lock_pid != pid:
                     results.append(CheckResult(
                         WARN, "daemon-lock",
-                        f"Lock claims PID {lock_pid} but pgrep finds PID {pid}.",
+                        f"Lock claims PID {lock_pid} but this install's daemon is PID {pid}.",
                     ))
                 else:
                     results.append(CheckResult(PASS, "daemon-lock", f"matches PID {pid}"))

@@ -177,3 +177,26 @@ Pruebas nuevas:
 | F4 | El primer arranque del daemon 3.1.0 crea además `baileys_auth_backup_desconocida_*`, y `--rollback` sugiere ese en lugar del respaldo del actualizador. | 3.1.1 |
 | F5 | Después del rollback, `.baileys-version` queda en la versión nueva y se sugiere `npm ci` en `mcp/`, aunque no había árbol previo. | 3.1.1 |
 | F6 | `sync.mjs` 2.12.1 deja llaves con permisos abiertos. | La 3.1.0 no lo hereda; verificar en la 3.1.1. |
+
+## Ronda 8 (F3): cada instalación reconoce solo su propio daemon, 30-nov
+
+Danny pidió reparar la herramienta de inmediato y dejar encendido el conector de Soporte.
+
+**Problema.** `wa-fix.py` (`_daemon_pid`, con `pgrep -f daemon.mjs`) y el watchdog (con un respaldo por nombre) tomaban el primer `daemon.mjs` de la Mac. Con dos instalaciones, el doctor, el `fix` del gancho de inicio de sesión, el `repair` (`os.kill`) y el watchdog (SIGTERM) podían diagnosticar, terminar o reiniciar el daemon de la otra. En la Mac, el `wa-fix` 2.12.1 de Danny informó «Lock claims PID 5048 but pgrep finds PID 1712»; el 1712 era el daemon de Soporte.
+
+**Cambio.**
+- Un PID solo cuenta como «el daemon» si su comando contiene `daemon.mjs` y su carpeta de trabajo real (`lsof … -d cwd`) es la carpeta de scripts de esa instalación. launchd fija `WorkingDirectory`.
+- `wa-fix` prueba en este orden: el lock propio, el PID que launchd informa para su propia etiqueta y los `daemon.mjs` vivos. Nunca devuelve el de otra instalación.
+- El watchdog aplica el mismo criterio al lock y al respaldo.
+
+**Pruebas** (`instance-pid-f3.test.mjs`):
+- Dos daemons falsos vivos, con el de Soporte arrancado primero para que `pgrep` lo liste antes:
+  - `wa-fix` y el watchdog de cada instalación devuelven su propio PID;
+  - un lock que nombra el PID de la otra se rechaza;
+  - el doctor da PASS en `daemon-process` y `daemon-lock`.
+- Solo el daemon personal vivo: la instalación de Soporte no ve ningún daemon y su doctor da FAIL en `daemon-process`.
+- Mutantes «tomar cualquier `daemon.mjs`», en `wa-fix` y en el watchdog: las 2 pruebas quedan en rojo; las dos devolvieron el PID real del daemon de Soporte.
+
+**En la Mac**, con una comprobación que solo lee: la lógica nueva da 5048 para la instalación personal y 1712 para la de Soporte.
+
+**No se tocó el conector de Danny.** Su 2.12.1 instalada sigue con la búsqueda por nombre hasta que se actualice, y eso espera su sí. Mientras tanto, su gancho `fix --quiet` puede volver a confundir los PIDs.
