@@ -39,8 +39,10 @@ scripts/.wa-watchdog-last-run
 scripts/.wa-woke-at
 scripts/.pre-hardening-backup-*/
 
-# Windows read-only build artifacts (large; rebuilt from source, never committed)
-windows/whatsapp-connector-win-readonly-*.zip
-windows/whatsapp-connector-win-readonly-*.zip.sha256
+# Versioned Mac and Windows release artifacts (rebuilt from source, never committed)
+whatsapp-vault-connector-v3.1.0-*.zip
+whatsapp-vault-connector-v3.1.0-*.zip.sha256
+out/*.zip
+out/*.sha256
 windows/evidencia/
 

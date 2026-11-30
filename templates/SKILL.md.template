@@ -17,7 +17,7 @@ description: |
 
   AUTO-UPDATE TRIGGER — "update the WhatsApp connector", "is there a new
   version?", "pull latest", "actualizá el conector", "hay update?": run
-  `bash __CLONE_DIR__/update.sh` and summarise what changed in plain language.
+  `bash "__SCRIPTS_DIR__/update.sh"` and summarise what changed in plain language.
 
   Do NOT use for sending one specific message (use the whatsapp_send MCP tool),
   for searching conversation history (whatsapp_read_recent), or for any other
@@ -124,10 +124,10 @@ After wa-fix + manual steps both done and still failing, suggest contacting the 
 When the user asks to update the connector (trigger phrases in the frontmatter), run:
 
 ```bash
-bash __CLONE_DIR__/update.sh
+bash "__SCRIPTS_DIR__/update.sh"
 ```
 
-The update script does: `git pull` → stop daemon → copy new source files → npm install only if needed → regenerate plists/launcher/skill from templates → restart daemon → `wa-fix doctor`. State (auth, message store, vault inbox) is preserved.
+The installed updater uses the checkout recorded at installation. It refreshes that checkout from `main`, then copies the programs and templates and runs `npm ci` from the lockfile only when it changes. It preserves the authentication directory and other state. From a ZIP, extract the new Mac package and run `bash "__SCRIPTS_DIR__/update.sh" --source "/path/to/extracted/package"`.
 
 ### How to interpret update.sh output
 
@@ -142,17 +142,9 @@ The update script does: `git pull` → stop daemon → copy new source files →
 **Doctor at the end shows FAIL**
 - The update succeeded but the connector landed in a broken state. Run `python3 "__SCRIPTS_DIR__/wa-fix.py" fix` to auto-repair, then re-run doctor.
 
-### Fallback if local clone is broken
+### If the source is unavailable
 
-If `update.sh` errors with "not a git repository", "fatal: not a git repository", or the clone directory is missing, the local checkout is broken or was deleted. Re-clone and re-run:
-
-```bash
-rm -rf __CLONE_DIR__
-git clone https://github.com/danilobrando/whatsapp-vault-connector __CLONE_DIR__
-bash __CLONE_DIR__/update.sh
-```
-
-The active install (auth keys, message store, vault inbox files) is in `__SCRIPTS_DIR__`, not in the clone, so wiping the clone is safe.
+The updater stops before changing the installation and prints a recovery message. Extract the current Mac ZIP and run its `update.sh`, or pass the extraction to the installed updater with `--source`. Do not delete the clone or authentication state.
 
 ### What NOT to do during updates
 

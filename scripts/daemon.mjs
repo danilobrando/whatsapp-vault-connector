@@ -18,24 +18,16 @@
  */
 
 import * as baileys from '@whiskeysockets/baileys'
-
-// The socket factory moved: it is the default export up to 6.7.x and a named
-// export from 6.17.x on, where `default` became a namespace object. Resolving
-// it from all three shapes means a Baileys bump does not take the daemon down
-// with `makeWASocket is not a function` — which is exactly how the 6.17.16
-// upgrade failed on first attempt.
-const makeWASocket = baileys.makeWASocket ?? baileys.default?.default ?? baileys.default
-if (typeof makeWASocket !== 'function') {
-  throw new Error('Baileys socket factory not found — incompatible version?')
-}
+import { resolveBaileys } from './lib/baileys-compat.mjs'
 const {
+  makeWASocket,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
   DisconnectReason,
   isJidGroup,
   isJidStatusBroadcast,
   isJidNewsletter,
-} = baileys
+} = resolveBaileys(baileys)
 import pino from 'pino'
 import crypto from 'crypto'
 import fs from 'fs'
@@ -167,7 +159,7 @@ const inboundRing = []         // [{ts, jid}] real inbound, pruned to 24h
 const decryptFailRing = []     // [{ts, jid, reason}] Signal failures, pruned to 24h
 const RING_WINDOW_MS = 24 * 60 * 60 * 1000
 
-// Bare number/id of a jid: "15551234567@s.whatsapp.net" -> "15551234567"
+// Bare number/id of a jid: "PHONE_NUMBER@s.whatsapp.net" -> "PHONE_NUMBER"
 // Append-only forensic trail for every outbound attempt.
 //
 // The IPC socket accepts `send` from any process running as this user — that is

@@ -2,6 +2,15 @@
 
 Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versionado: [SemVer](https://semver.org/lang/es/)
 
+## [3.1.0] — 2026-11-29
+
+### Añadido
+- Una sola línea para macOS y Windows, ZIP reproducible para Mac y ZIP de solo lectura para Windows, y resolución compartida de las formas de exportación de Baileys 6.7/6.17.
+- Instalación opcional de MCP y actualizaciones desde una fuente registrada que conservan el estado de autenticación.
+
+### Cambiado
+- Baileys queda fijado en 6.7.24 para ambos paquetes. Las credenciales creadas con 6.17.x requieren un ensayo manual antes de recomendar la actualización.
+
 ## [3.0.1] — 2026-10-13
 
 ### Corregido — solo Windows

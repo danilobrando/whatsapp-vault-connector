@@ -7,7 +7,7 @@
  */
 
 /**
- * Build `whatsapp-vault-connector-v3.0.1-win-x64.zip`.
+ * Build `whatsapp-vault-connector-v3.1.0-win-x64.zip`.
  *
  * The artifact is what the product's launcher downloads onto a Windows 11
  * machine with no administrator: portable Node (documented in
@@ -27,6 +27,7 @@ import { builtinModules } from 'module'
 import { fileURLToPath } from 'url'
 import { writeZip } from './lib/zip.mjs'
 import { checkReadonly } from './check-readonly.mjs'
+import { assertNoRuntimeState } from './lib/build-safety.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..') // repository root
@@ -256,6 +257,7 @@ function dependencyManifest(files) {
 }
 
 function main() {
+  assertNoRuntimeState(SCRIPTS)
   const pkgFile = path.join(SCRIPTS, 'package.json')
   const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'))
   const lock = JSON.parse(fs.readFileSync(path.join(SCRIPTS, 'package-lock.json'), 'utf8'))

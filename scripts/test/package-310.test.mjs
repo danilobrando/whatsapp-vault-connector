@@ -1,0 +1,95 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { listZip, readZip } from '../lib/zip.mjs'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+const OUT = process.env.OUT
+const MAC = 'whatsapp-vault-connector-v3.1.0-mac.zip'
+const WIN = 'whatsapp-vault-connector-v3.1.0-win-x64.zip'
+const exec = (command, args, options = {}) => spawnSync(command, args, { cwd: ROOT, encoding: 'utf8', ...options })
+const digest = (buf) => crypto.createHash('sha256').update(buf).digest('hex')
+
+test('both real ZIPs match the positive inventories, hashes, privacy and repeat-build bytes', { skip: !OUT }, () => {
+  const macPath = path.join(OUT, MAC)
+  const winPath = path.join(OUT, WIN)
+  assert.ok(fs.existsSync(macPath), `missing ${macPath}`)
+  const macBuf = fs.readFileSync(macPath)
+  const mac = listZip(macBuf)
+  const expectedMac = [
+    'install.sh', 'update.sh', 'LICENSE', 'THIRD-PARTY-LICENSES.md', 'README.md',
+    'scripts/daemon.mjs', 'scripts/sync.mjs', 'scripts/lib/baileys-compat.mjs',
+    'scripts/send.mjs', 'scripts/send-document.mjs',
+    'scripts/mcp-server.mjs', 'scripts/download_wa_photo.mjs', 'scripts/atomic-auth-state.mjs',
+    'scripts/wa-fix.py', 'scripts/wa-watchdog.sh', 'scripts/run-daemon.sh',
+    'scripts/package.json', 'scripts/package-lock.json',
+    ...fs.readdirSync(path.join(ROOT, 'templates')).filter((name) => fs.statSync(path.join(ROOT, 'templates', name)).isFile()).map((name) => `templates/${name}`),
+  ].sort()
+  assert.deepEqual(mac, expectedMac)
+  assert.ok(mac.every((name) => !name.includes('node_modules') && !name.includes('/test/')))
+  assert.ok(!mac.some((name) => name.endsWith('.mcp-enabled') || name.endsWith('.connector-source')))
+
+  const macText = readZip(macBuf).map((entry) => entry.data.toString('utf8')).join('\n')
+  assert.doesNotMatch(macText, /\/Users\/[^\s"']+/)
+  assert.doesNotMatch(macText, /\b\d{7,15}@[a-z.]+\b/i)
+  assert.deepEqual(fs.readFileSync(`${macPath}.sha256`, 'utf8'), `${digest(macBuf)}  ${MAC}\n`)
+
+  assert.ok(fs.existsSync(winPath), `missing ${winPath}`)
+  const winBuf = fs.readFileSync(winPath)
+  const winText = readZip(winBuf).filter((entry) => !entry.name.startsWith('node_modules/')).map((entry) => entry.data.toString('utf8')).join('\n')
+  assert.doesNotMatch(winText, /\/Users\/[^\s"']+/)
+  assert.doesNotMatch(winText, /\b\d{7,15}@[a-z.]+\b/i)
+  assert.deepEqual(fs.readFileSync(`${winPath}.sha256`, 'utf8'), `${digest(winBuf)}  ${WIN}\n`)
+
+  const ownedWin = listZip(winBuf).filter((name) => !name.startsWith('node_modules/'))
+  assert.ok(ownedWin.includes('win/cli.mjs'))
+  assert.ok(ownedWin.includes('atomic-auth-state.mjs'))
+  assert.ok(ownedWin.every((name) => !/(^|\/)(test|tests|fixtures|dobles)(\/|$)/i.test(name)))
+
+  const corrupted = Buffer.from(macBuf)
+  corrupted[Math.floor(corrupted.length / 2)] ^= 1
+  assert.notEqual(digest(corrupted), digest(macBuf), 'a byte mutation must invalidate the saved digest')
+  assert.notEqual(digest(corrupted), fs.readFileSync(`${macPath}.sha256`, 'utf8').split(/\s+/)[0], 'mutated ZIP must not match its saved .sha256')
+
+  const repeatDir = path.join(OUT, 'repeat-build')
+  fs.mkdirSync(repeatDir, { recursive: true })
+  for (const [builder, filename] of [['build-mac.mjs', MAC], ['build-win-readonly.mjs', WIN]]) {
+    const result = exec(process.execPath, [path.join(ROOT, 'scripts', builder), '--out', repeatDir])
+    assert.equal(result.status, 0, `${builder}: ${result.stderr}`)
+    assert.deepEqual(fs.readFileSync(path.join(repeatDir, filename)), fs.readFileSync(path.join(OUT, filename)), `${filename} bytes`)
+    assert.deepEqual(fs.readFileSync(`${path.join(repeatDir, filename)}.sha256`), fs.readFileSync(`${path.join(OUT, filename)}.sha256`))
+  }
+})
+
+test('preflight rejects runtime state before either packager can emit an artifact', () => {
+  const state = path.join(ROOT, 'scripts', 'baileys_auth')
+  const messageStore = path.join(ROOT, 'scripts', '.message_store.json')
+  const output = path.join(OUT || '/tmp', 'runtime-state-mutant-output')
+  fs.mkdirSync(state, { recursive: true })
+  fs.writeFileSync(path.join(state, 'creds.json'), '{"synthetic":true}\n')
+  fs.writeFileSync(messageStore, '{"synthetic":true}\n')
+  try {
+    for (const builder of ['build-mac.mjs', 'build-win-readonly.mjs']) {
+      const result = exec(process.execPath, [path.join(ROOT, 'scripts', builder), '--out', output])
+      assert.notEqual(result.status, 0, `${builder} accepted synthetic auth state`)
+      assert.match(result.stderr, /runtime state/i)
+    }
+  } finally {
+    fs.rmSync(state, { recursive: true, force: true })
+    fs.rmSync(messageStore, { force: true })
+  }
+})
+
+test('artifact names are ignored and no ZIP/hash was written into the repository', () => {
+  for (const name of [MAC, WIN]) {
+    const ignored = exec('git', ['check-ignore', '--no-index', '-q', name])
+    assert.equal(ignored.status, 0, `${name} missing from .gitignore`)
+  }
+  const status = exec('git', ['status', '--porcelain'])
+  assert.equal(status.status, 0)
+  assert.doesNotMatch(status.stdout, /\.(?:zip|tar\.gz|sha256)(?:\s|$)/)
+})

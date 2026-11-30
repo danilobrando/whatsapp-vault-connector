@@ -5,6 +5,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 English is canonical. A fuller Spanish account, written as the work happened,
 is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 
+## [3.1.0] — 2026-11-29
+
+### Added
+- One release line for macOS and Windows, deterministic Mac and read-only Windows ZIPs, and a shared Baileys 6.7/6.17 export resolver.
+- Optional MCP installation and source-aware in-place updates that preserve authentication state.
+
+### Changed
+- Pin Baileys to 6.7.24 across both packages. Existing credentials made with 6.17.x still need a manual test before recommending an update.
+
 ## [3.0.1] — 2026-10-13
 
 ### Fixed — Windows only

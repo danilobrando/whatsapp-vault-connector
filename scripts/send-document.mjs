@@ -10,7 +10,7 @@
  *
  * Usage:
  *   node send-document.mjs --jid "120363000000000000@g.us" --file "/tmp/foo.pdf" --caption "Hola"
- *   node send-document.mjs --jid "15551234567" --file "/tmp/foo.pdf"
+ *   node send-document.mjs --jid "PHONE_NUMBER" --file "/tmp/foo.pdf"
  *
  * Group JIDs end in @g.us. Personal JIDs end in @s.whatsapp.net.
  * Requires an existing baileys_auth/ session.

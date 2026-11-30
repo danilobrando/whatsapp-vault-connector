@@ -10,8 +10,8 @@
 # What it does:
 #  1. Asks for: vault root, sender name shown in vault, timezone.
 #  2. Substitutes paths into plist + launcher + skill templates.
-#  3. Copies scripts into <vault>/⚙️ Meta/scripts/whatsapp/.
-#  4. Runs `npm install` for Baileys dependencies.
+#  3. Copies scripts, templates and updater into <vault>/connectors/whatsapp/.
+#  4. Runs `npm ci` for the selected Baileys/MCP dependency set.
 #  5. Installs the launchd plists (daemon + watchdog) into ~/Library/LaunchAgents.
 #  6. Installs the MCP launcher into ~/.claude/whatsapp-mcp.sh.
 #  7. Installs the whatsapp-recovery skill into ~/.claude/skills/ — unless the
@@ -103,6 +103,15 @@ LAUNCHD_LABEL_WATCHDOG="${WHATSAPP_WATCHDOG_LABEL:-com.whatsapp-connector.watchd
 # state in one tree that's easy to back up / migrate / uninstall.
 SCRIPTS_DIR="$VAULT_ROOT/connectors/whatsapp"
 
+echo
+echo "Choose how Claude Code connects to this installation:"
+echo "  MCP enables WhatsApp tools in Claude Code and installs its optional SDK."
+read -p "Install MCP support? [y/N] " MCP_CHOICE
+case "${MCP_CHOICE:-N}" in
+  [yY]*) MCP_ENABLED=true ;;
+  *) MCP_ENABLED=false ;;
+esac
+
 say ""
 say "About to install with:"
 say "  Scripts dir:        $SCRIPTS_DIR"
@@ -127,6 +136,11 @@ ok "Previous launchd jobs unloaded (if any existed)."
 bold "Step 4/12: Copying scripts into vault"
 mkdir -p "$SCRIPTS_DIR/logs"
 cp -R "$PKG_DIR/scripts/"* "$SCRIPTS_DIR/"
+mkdir -p "$SCRIPTS_DIR/templates"
+cp -R "$PKG_DIR/templates/"* "$SCRIPTS_DIR/templates/"
+cp "$PKG_DIR/update.sh" "$SCRIPTS_DIR/update.sh"
+printf '%s\n' "$MCP_ENABLED" > "$SCRIPTS_DIR/.mcp-enabled"
+printf '%s\n' "$PKG_DIR" > "$SCRIPTS_DIR/.connector-source"
 chmod +x "$SCRIPTS_DIR/run-daemon.sh" "$SCRIPTS_DIR/wa-watchdog.sh" "$SCRIPTS_DIR/wa-fix.py"
 ok "Copied to $SCRIPTS_DIR"
 
@@ -170,10 +184,17 @@ IGNORE
 touch "$SCRIPTS_DIR/.nosync" 2>/dev/null || true
 ok "Wrote $SCRIPTS_DIR/.gitignore (keeps your WhatsApp keys out of your vault's git history)"
 
-(cd "$SCRIPTS_DIR" && npm install --silent --no-audit --no-fund) || {
-  err "npm install failed. Check network and re-run installer."
-  exit 1
-}
+if [ "$MCP_ENABLED" = true ]; then
+  (cd "$SCRIPTS_DIR" && npm ci --omit=dev) || {
+    err "npm ci failed. Check network and re-run installer."
+    exit 1
+  }
+else
+  (cd "$SCRIPTS_DIR" && npm ci --omit=dev --omit=optional) || {
+    err "npm ci failed. Check network and re-run installer."
+    exit 1
+  }
+fi
 ok "Dependencies installed."
 
 # ── Substitute templates ─────────────────────────────────────────────────────
@@ -209,11 +230,15 @@ substitute "$PKG_DIR/templates/whatsapp-daemon.plist.template" "$HOME/Library/La
 substitute "$PKG_DIR/templates/whatsapp-watchdog.plist.template" "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_WATCHDOG}.plist"
 ok "Plists installed in ~/Library/LaunchAgents/"
 
-bold "Step 7/12: Installing MCP launcher"
-mkdir -p "$HOME/.claude"
-substitute "$PKG_DIR/templates/whatsapp-mcp.sh.template" "$HOME/.claude/whatsapp-mcp.sh"
-chmod +x "$HOME/.claude/whatsapp-mcp.sh"
-ok "MCP launcher at ~/.claude/whatsapp-mcp.sh"
+bold "Step 7/12: Configuring optional MCP support"
+if [ "$MCP_ENABLED" = true ]; then
+  mkdir -p "$HOME/.claude"
+  substitute "$PKG_DIR/templates/whatsapp-mcp.sh.template" "$HOME/.claude/whatsapp-mcp.sh"
+  chmod +x "$HOME/.claude/whatsapp-mcp.sh"
+  ok "MCP launcher at ~/.claude/whatsapp-mcp.sh"
+else
+  ok "MCP disabled; use the installed send commands when explicitly needed."
+fi
 
 bold "Step 8/12: Installing whatsapp-recovery skill"
 # If this connector was installed as a Claude Code plugin, that plugin already
@@ -274,7 +299,8 @@ fi
 
 # ── Register MCP in .mcp.json ────────────────────────────────────────────────
 
-bold "Step 9/12: Registering the WhatsApp MCP server in .mcp.json"
+bold "Step 9/12: Registering optional WhatsApp MCP server"
+if [ "$MCP_ENABLED" = true ]; then
 MCP_JSON_VAULT="$VAULT_ROOT/.mcp.json"
 MCP_JSON_GLOBAL="$HOME/.mcp.json"
 TARGET_MCP_JSON=""
@@ -302,6 +328,9 @@ with open(path, 'w', encoding='utf-8') as f:
     f.write('\n')
 PYEOF
 ok "MCP server 'whatsapp' registered in $TARGET_MCP_JSON"
+else
+  ok "Skipped MCP registration."
+fi
 
 # ── Optional: session-start hook ─────────────────────────────────────────────
 

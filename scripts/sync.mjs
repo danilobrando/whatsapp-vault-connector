@@ -13,24 +13,22 @@
  * to your Obsidian vault. Re-runs are incremental — only new messages.
  *
  * Usage:
- *   cd scripts/whatsapp && npm install
+ *   cd scripts/whatsapp && npm ci --omit=dev --omit=optional
  *   node sync.mjs
  *   node sync.mjs --groups   # include group chats
  *
  * Session is saved in baileys_auth/ — no re-scan on subsequent runs.
  */
 
-import makeWASocket, {
-  useMultiFileAuthState,
-  fetchLatestBaileysVersion,
-  DisconnectReason,
-  isJidGroup,
-} from '@whiskeysockets/baileys'
+import * as baileys from '@whiskeysockets/baileys'
+import { resolveBaileys } from './lib/baileys-compat.mjs'
 import qrcodeTerminal from 'qrcode-terminal'
 import pino from 'pino'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
+
+const { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason, isJidGroup } = resolveBaileys(baileys)
 
 // ── Config ────────────────────────────────────────────────────────────────────
 

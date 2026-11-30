@@ -4,7 +4,7 @@ Keep a WhatsApp session alive on your Mac, write every conversation into your
 Obsidian vault as markdown, and let Claude Code read and send messages through
 it — with a health layer that tells you when it breaks instead of failing quietly.
 
-By [Danny Bravo](https://github.com/danilobrando) · MIT · **v3.0.1 — macOS alpha · Windows read-only**
+By [Danny Bravo](https://github.com/danilobrando) · MIT · **v3.1.0 — Mac and Windows**
 
 ```
    your phone ──QR──▶ ┌─────────────────────────────────────────┐
@@ -142,11 +142,12 @@ The installer is interactive and asks:
    yours works with `bash wa-watchdog.sh --test-alert`.
 5. Timezone
 
-Then it copies scripts to `<vault>/connectors/whatsapp/`, **writes a
+Then it copies scripts and update templates to `<vault>/connectors/whatsapp/`, **writes a
 `.gitignore` there** so your Signal keys and `node_modules` cannot be committed
-with your vault, installs npm dependencies, generates the launchd plists,
-registers the MCP server, optionally adds a session-start hook, and walks you
-through pairing.
+with your vault, installs the pinned dependencies, generates the launchd plists,
+and asks whether to install optional MCP support. The default is no; choosing
+MCP installs its optional SDK and registers the server. It optionally adds a
+session-start hook, and walks you through pairing.
 
 Re-running the installer is safe. It is idempotent and unloads any running
 daemon first.
@@ -161,11 +162,15 @@ the plugin. A skill left over from a pre-plugin install is retired to
 ### Updating
 
 ```bash
-bash ~/whatsapp-vault-connector/update.sh
+bash "<vault>/connectors/whatsapp/update.sh"
 ```
 
-It preserves your settings — display name, timezone, filename suffix and alert
-configuration are read back out of the existing plists, not asked again.
+It uses the checkout registered at install, preserves your settings and MCP
+choice, and runs `npm ci` from the lockfile if dependencies change. For the
+first update from a Mac ZIP, run that ZIP's `update.sh`; for later ZIP updates,
+extract the new package and run the installed updater with
+`--source "/path/to/extracted/package"`. If no source is available, it stops
+before changing the installation and explains how to recover.
 
 ## Windows 10/11 (read-only)
 
@@ -177,7 +182,7 @@ reachable `sendMessage`, and the build fails if one reappears.
 
 - **Node:** the official `win-x64` zip, pinned by version and SHA-256 in
   [`windows/NODE-VERSION`](windows/NODE-VERSION). Nothing is installed machine-wide.
-- **State:** connector state lives under `%LOCALAPPDATA%\System3\whatsapp\3.0.1\state\`;
+- **State:** connector state lives under `%LOCALAPPDATA%\System3\whatsapp\3.1.0\state\`;
   program files and portable Node stay outside that state directory.
 - **Scheduling:** not in the connector. It offers `run` (foreground) and `stop`;
   the product's launcher owns the schedule.
@@ -186,7 +191,7 @@ reachable `sendMessage`, and the build fails if one reappears.
   sync; documents stay inside their lote and other media is omitted.
 
 ```bat
-:: unpack the artifact and portable Node under %LOCALAPPDATA%\System3\whatsapp\3.0.1\
+:: unpack the artifact and portable Node under %LOCALAPPDATA%\System3\whatsapp\3.1.0\
 node cli.mjs version
 node cli.mjs link --code 57300XXXXXXX
 node cli.mjs allow --set allow.json
@@ -198,13 +203,15 @@ node cli.mjs logout
 Exit codes: `0` ok · `2` usage · `3` not linked · `4` no network · `5` invalid
 session · `10` internal.
 
-Build and verify the artifact (on any machine with the repo checked out):
+Build the Mac package from the positive production inventory, then install the
+Windows production dependencies and build its read-only package:
 
 ```bash
-cd scripts && npm install --omit=optional
-node build-win-readonly.mjs          # writes windows/whatsapp-vault-connector-v3.0.1-win-x64.zip (+ .sha256)
-node check-readonly.mjs ../windows/whatsapp-vault-connector-v3.0.1-win-x64.zip
-node --test                          # the test suite, including the read-only negative test
+node scripts/build-mac.mjs --out ../out
+cd scripts && npm ci --omit=dev --omit=optional
+node build-win-readonly.mjs --out ../out
+node check-readonly.mjs ../out/whatsapp-vault-connector-v3.1.0-win-x64.zip
+node --test test/build-win.test.mjs test/check-readonly.test.mjs
 ```
 
 ## Pairing

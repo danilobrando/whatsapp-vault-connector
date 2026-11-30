@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "version": "3.1.0",
+  "recordedAt": "2026-11-30T01:58:28.950Z",
+  "advisory": "GHSA-qvv5-jq5g-4cgg",
+  "cve": "CVE-2026-48063",
+  "package": {
+    "name": "@whiskeysockets/baileys",
+    "manifestPin": "6.7.24",
+    "lockVersion": "6.7.24"
+  },
+  "affectedRange": "<6.7.22 (v6); patched release stated by the upstream advisory: 6.7.22",
+  "consultedSource": {
+    "url": "https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-qvv5-jq5g-4cgg",
+    "consultedAt": "2026-11-30T01:58:28.950Z",
+    "evidence": "Upstream GitHub advisory lists affected versions below 6.7.22 and patched version 6.7.22."
+  },
+  "audit": {
+    "command": "npm audit --omit=dev --package-lock-only --json",
+    "exitCode": 1,
+    "stdout": "{\n  \"message\": \"request to https://registry.npmjs.org/-/npm/v1/security/audits/quick failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org\",\n  \"error\": {\n    \"summary\": \"\",\n    \"detail\": \"\"\n  }\n}\n",
+    "stderr": "npm warn audit request to https://registry.npmjs.org/-/npm/v1/security/audits/quick failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org\nnpm error audit endpoint returned an error\nnpm error Log files were not written due to an error writing to the directory: /Users/dannybravo/.npm/_logs\nnpm error You can rerun the command with `--loglevel=verbose` to see the logs in your terminal\n",
+    "rawOutput": "{\n  \"message\": \"request to https://registry.npmjs.org/-/npm/v1/security/audits/quick failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org\",\n  \"error\": {\n    \"summary\": \"\",\n    \"detail\": \"\"\n  }\n}\n\n--- stderr ---\nnpm warn audit request to https://registry.npmjs.org/-/npm/v1/security/audits/quick failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org\nnpm error audit endpoint returned an error\nnpm error Log files were not written due to an error writing to the directory: /Users/dannybravo/.npm/_logs\nnpm error You can rerun the command with `--loglevel=verbose` to see the logs in your terminal\n"
+  },
+  "decision": "sin determinar",
+  "conclusion": "npm audit no pudo confirmar el estado del advisory; se conserva como riesgo abierto.",
+  "mitigation": {
+    "status": "riesgo abierto",
+    "evidence": "Pinned version 6.7.24; npm audit exit 1. No mitigation beyond recorded upstream release evidence was applied."
+  }
+}

@@ -9,8 +9,8 @@
  * send.mjs — Send a WhatsApp message using existing Baileys session.
  *
  * Usage:
- *   node send.mjs --to "15551234567" --msg "Hola!"
- *   node send.mjs --to "15551234567@s.whatsapp.net" --msg "Hola!"
+ *   node send.mjs --to "PHONE_NUMBER" --msg "Hola!"
+ *   node send.mjs --to "PHONE_NUMBER@s.whatsapp.net" --msg "Hola!"
  *   node send.mjs --search "Alex" --msg "Hola!"
  *
  * Requires an existing baileys_auth/ session (run sync.mjs first).
@@ -115,7 +115,7 @@ function resolveJid(args) {
     process.exit(1)
   }
 
-  console.error('Usage: node send.mjs --to "15551234567" --msg "text"')
+  console.error('Usage: node send.mjs --to "PHONE_NUMBER" --msg "text"')
   console.error('       node send.mjs --search "Alex" --msg "text"')
   process.exit(1)
 }
