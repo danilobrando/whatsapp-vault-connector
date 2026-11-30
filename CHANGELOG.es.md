@@ -9,14 +9,14 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 - Instalación opcional de MCP y actualizaciones desde una fuente registrada que conservan el estado de autenticación.
 - Actualizaciones transaccionales con rollback, guarda para bajar Baileys que deja pasar la migración prevista 6.17.x → 6.7.22+ después de respaldar la sesión, compatibilidad con actualizadores viejos de clon y paquete MCP separado.
 
+### Corregido
+- Dos instalaciones en la misma Mac (por ejemplo una cuenta personal y una de soporte) ya no actúan sobre el daemon de la otra. `wa-fix` (doctor, fix, repair y el gancho de inicio de sesión) y el watchdog aceptan un PID solo si `node` ejecuta `daemon.mjs` desde la carpeta de esa instalación, comparada por identidad de carpeta (sirven rutas con tildes, emojis u otras mayúsculas, sin locale). Encuentran su job de launchd por el plist que apunta a esa carpeta, no por `WHATSAPP_DAEMON_LABEL` ni su valor por defecto; si no hay ese plist, no hacen kickstart, unload ni load. Si no se puede leer la carpeta de trabajo, el doctor avisa y nada se reinicia. Un lock que nombra un PID reutilizado se trata como rancio.
+
 ### Cambiado
-- Baileys queda fijado en 6.7.24 para ambos paquetes. Las credenciales creadas con 6.17.x requieren un ensayo manual antes de recomendar la actualización.
+- Baileys queda fijado en 6.7.24 para ambos paquetes. Un ensayo con una cuenta real (30-nov) pasó credenciales de 6.17.16 a 6.7.24 sin QR nuevo, y `--rollback` volvió a 6.17.16 conectado.
 - El SDK MCP queda en su propio lockfile de instalación opcional, en 1.32.2; la instalación predeterminada conserva los opcionales de plataforma como sharp.
 
 ## [3.0.1] — 2026-10-13
-
-### Corregido
-- Dos instalaciones en la misma Mac (por ejemplo una cuenta personal y una de soporte) ya no actúan sobre el daemon de la otra. `wa-fix` (doctor, fix, repair y el gancho de inicio de sesión) y el watchdog aceptan un PID solo si ejecuta `daemon.mjs` desde la carpeta de esa instalación, nunca por el nombre del proceso.
 
 ### Corregido — solo Windows
 - Corrige un comentario que hacía que el verificador de System 3 rechazara el artefacto; sin cambios de comportamiento.

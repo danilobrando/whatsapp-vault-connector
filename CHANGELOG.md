@@ -12,14 +12,14 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 - Optional MCP installation and source-aware in-place updates that preserve authentication state.
 - Transactional upgrades with rollback, a Baileys downgrade guard that lets the supported 6.17.x → 6.7.22+ migration through after a session backup, compatibility with older clone updaters, and a separate MCP package.
 
+### Fixed
+- Two installs on one Mac (for example a personal and a support account) no longer act on each other's daemon. `wa-fix` (doctor, fix, repair, the session-start hook) and the watchdog accept a PID only if `node` runs `daemon.mjs` from that install's own directory, compared by directory identity (non-ASCII and differently cased paths work, without a locale). They find their launchd job from the plist that points at that directory, not from `WHATSAPP_DAEMON_LABEL` or its default; with no such plist they refuse to kickstart, unload or load anything. If the working directory cannot be read, the doctor warns and nothing restarts. A lock naming a reused PID is treated as stale.
+
 ### Changed
-- Pin Baileys to 6.7.24 across both packages. Existing credentials made with 6.17.x still need a manual test before recommending an update.
+- Pin Baileys to 6.7.24 across both packages. A rehearsal with a real account (30-Nov) moved 6.17.16 credentials to 6.7.24 without a new QR, and `--rollback` returned to 6.17.16 connected.
 - Move the MCP SDK to its own opt-in lockfile at 1.32.2; default installs retain platform optional dependencies such as sharp.
 
 ## [3.0.1] — 2026-10-13
-
-### Fixed
-- Two installs on one Mac (for example a personal and a support account) no longer act on each other's daemon: `wa-fix` (doctor, fix, repair, the session-start hook) and the watchdog accept a PID only if it runs `daemon.mjs` from that install's own directory, never by process name alone.
 
 ### Fixed — Windows only
 - Corrected a comment that caused the System 3 verifier to reject the artifact; no behavior changes.

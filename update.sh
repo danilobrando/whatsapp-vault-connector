@@ -45,6 +45,16 @@ if [ -z "$SCRIPTS_DIR" ] || [ ! -d "$SCRIPTS_DIR" ]; then
   echo "update: cannot read a valid WorkingDirectory from $DAEMON_PLIST" >&2
   exit 1
 fi
+# The copy installed inside a connector folder (used for --rollback and
+# --restore-auth) must only act on that folder. Several installs can share a
+# Mac; run without WHATSAPP_DAEMON_LABEL, a support install's updater would
+# otherwise stop and replace the personal install found under the default label.
+UPDATER_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+if [ -f "$UPDATER_DIR/daemon.mjs" ] && [ -f "$UPDATER_DIR/wa-fix.py" ] && ! [ "$UPDATER_DIR" -ef "$SCRIPTS_DIR" ]; then
+  echo "update: this updater belongs to $UPDATER_DIR, but '$LABEL_D' runs $SCRIPTS_DIR." >&2
+  echo "update: refusing to touch another install. Set WHATSAPP_DAEMON_LABEL and WHATSAPP_WATCHDOG_LABEL to this install's labels." >&2
+  exit 1
+fi
 
 # A mkdir lock is shared by updates, rollback and credential restoration.
 # exec preserves the PID; only that owner may reuse the lock on re-exec.

@@ -200,3 +200,48 @@ Danny pidió reparar la herramienta de inmediato y dejar encendido el conector d
 **En la Mac**, con una comprobación que solo lee: la lógica nueva da 5048 para la instalación personal y 1712 para la de Soporte.
 
 **No se tocó el conector de Danny.** Su 2.12.1 instalada sigue con la búsqueda por nombre hasta que se actualice, y eso espera su sí. Mientras tanto, su gancho `fix --quiet` puede volver a confundir los PIDs.
+
+## Ronda 9: correcciones de la revisión de R8 (Sonnet), 30-nov
+
+La revisión independiente dejó R7 lista y R8 lista con cambios por dos P1. Se corrigieron P1-1, P1-2, P2-1, P2-2 (en `wa-fix`), P2-3 y P3-1, y la parte de P3-2 que toca el CHANGELOG y las notas.
+
+| Hallazgo | Corrección |
+|---|---|
+| P1-1: rutas con tildes, emoji u otras mayúsculas no coincidían con la salida de `lsof` | `lsof` corre con `LC_ALL=en_US.UTF-8` y desde `/usr/sbin/lsof`. La carpeta se compara por identidad (`-ef` en bash y `os.path.samefile` en Python), no por texto. |
+| P1-2: una instalación sin variables actuaba sobre la etiqueta por defecto | `wa-fix` y el watchdog buscan su propio job de launchd: el plist cuyo `WorkingDirectory` es su carpeta (daemon) o el que ejecuta su `wa-watchdog.sh`. Si no hay ninguno, no hacen kickstart, unload ni load, y el doctor marca FAIL en `launchd-plist` con la carpeta del dueño de esa etiqueta. `repair` sale con código 2 antes de respaldar o borrar nada. El `update.sh` instalado dentro de una carpeta del conector se niega si la etiqueta apunta a otra carpeta. |
+| P2-1: `lsof` fallando se trataba como «no es mío» | Hay tres estados: mío, ajeno y desconocido. Un PID desconocido cuenta como propio solo si launchd lo informa para la etiqueta ya verificada. Si sigue desconocido, el doctor da WARN sin arreglo automático y el watchdog registra `cwd_unknown` sin reiniciar. |
+| P2-2: lock con PID reutilizado | El chequeo `daemon-lock` y su arreglo tratan como rancio un lock que nombra un proceso vivo que no es el daemon de esta instalación. Queda pendiente la misma regla en `acquireLock` de `daemon.mjs` (3.1.1). |
+| P3-1: un `tail` o `vim` sobre `daemon.mjs` pasaba por daemon | Se exige que el ejecutable sea `node` y que un argumento sea `daemon.mjs`. |
+| P3-2: CHANGELOG | La entrada pasó de 3.0.1 a 3.1.0, y las notas en/es la mencionan. También se quitó la frase de que 6.17.x necesitaba ensayo manual, porque el ensayo ya se hizo. |
+
+**Pruebas** (`instance-pid-f3.test.mjs`, 10 casos, todos con un entorno como el de launchd, sin `LANG`):
+- ruta `José Núñez ⚙️ Meta` (con `PYTHONCOERCECLOCALE=0`, porque si no Python exporta un locale UTF-8 y esconde el fallo);
+- la misma carpeta escrita con otras mayúsculas;
+- una instalación sin plist propio, con y sin `WHATSAPP_DAEMON_LABEL` por defecto: `doctor`, `fix`, `repair --yes` y el watchdog completo no llaman a `launchctl` con acciones;
+- Soporte con plist propio y la variable apuntando a la etiqueta por defecto: el kickstart va a la etiqueta de Soporte;
+- `lsof` que falla;
+- launchd informando el PID ajeno para la etiqueta propia;
+- `tail -f daemon.mjs`;
+- lock con un PID reutilizado;
+- `update.sh` de otra carpeta.
+
+**Mutantes, todos en rojo:**
+- comparar por texto, en Python o en bash;
+- quitar el locale en bash, y en Python con la coerción apagada;
+- dar la etiqueta por verificada, en Python o en bash;
+- tratar «desconocido» como «ajeno», en los dos lados;
+- quitar la comparación de carpeta, en los dos lados;
+- aceptar cualquier ejecutable;
+- conservar el lock con PID reutilizado;
+- quitar la guarda de `update.sh`.
+
+**Suites:** Mac 107/107, Windows 25/25. El ZIP Mac nuevo tiene SHA-256 `d9a0fa79…a75`; el de Windows no cambia.
+
+**En la Mac:**
+- La comprobación del watchdog nuevo, que solo lee, sin variables ni locale, dio PID 5048 con la etiqueta por defecto para la instalación personal y 1712 con la etiqueta de Soporte para la de Soporte.
+- En la instancia de Soporte se reemplazaron `wa-fix.py`, `wa-watchdog.sh` y `update.sh` por los corregidos. Los originales están en `ensayo/soporte-pre-r9/`. No se reinició nada y su watchdog sigue descargado.
+- El doctor de Soporte sin variables da PASS en plist, proceso y lock.
+- `update.sh --rollback` de Soporte sin variables se negó con exit 1.
+- Las huellas de Danny no cambiaron y su daemon sigue con el PID 5048.
+
+**Queda para 3.1.1:** `acquireLock` en `daemon.mjs` (P2-2) y los P3-3 a P3-6 de F2.

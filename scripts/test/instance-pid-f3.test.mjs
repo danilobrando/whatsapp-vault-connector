@@ -1,6 +1,13 @@
 // F3: two installs on one Mac (a personal account and a support account).
-// Each install's wa-fix and watchdog must resolve ONLY its own daemon.mjs,
-// identified by the process working directory, never by name alone.
+// Each install's wa-fix and watchdog must resolve ONLY its own daemon.mjs and
+// act ONLY on its own launchd job:
+//   - the daemon is identified by its working directory, compared by identity
+//     (not spelling: lsof escapes non-ASCII without a UTF-8 locale and reports
+//     case differently from pwd);
+//   - the launchd label is found from the plist that points at this install,
+//     never taken blindly from WHATSAPP_DAEMON_LABEL or its default;
+//   - an unreadable cwd is "unknown", which never triggers a restart.
+// Every process here runs with a launchd-like environment: no LANG/LC_*.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -10,43 +17,94 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const DEFAULT_LABEL = 'com.whatsapp-connector.daemon'
+const SOPORTE_LABEL = 'com.whatsapp-connector.soporte.daemon'
 
-function makeInstall(root, name) {
-  const dir = path.join(root, name, 'connectors', 'whatsapp')
+function fixture() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wa-f3-')))
+  const home = path.join(root, 'home')
+  const stub = path.join(root, 'stub-bin')
+  fs.mkdirSync(path.join(home, 'Library', 'LaunchAgents'), { recursive: true })
+  fs.mkdirSync(stub, { recursive: true })
+  // launchctl double: records every call; `list LABEL` answers only for
+  // STUB_LIST_LABEL; kickstart starts the fake daemon from STUB_START_DIR.
+  fs.writeFileSync(path.join(stub, 'launchctl'), `#!/bin/bash
+echo "$*" >> "$STUB_LOG"
+if [ "$1" = list ]; then
+  if [ -n "\${STUB_LIST_LABEL:-}" ] && [ "$2" = "$STUB_LIST_LABEL" ]; then
+    printf '{\\n\\t"Label" = "%s";\\n\\t"PID" = %s;\\n};\\n' "$2" "$STUB_LIST_PID"; exit 0
+  fi
+  exit 113
+fi
+if [ "$1" = kickstart ] && [ -n "\${STUB_START_DIR:-}" ]; then
+  ( cd "$STUB_START_DIR" && exec "$STUB_NODE" daemon.mjs ) >/dev/null 2>&1 &
+  echo $! >> "$STUB_STARTED"
+fi
+exit 0
+`, { mode: 0o755 })
+  // No desktop notifications or mail from the watchdog under test.
+  for (const b of ['osascript', 'mail', 'afplay']) fs.writeFileSync(path.join(stub, b), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  // lsof that fails, for the "cwd unreadable" cases.
+  fs.writeFileSync(path.join(stub, 'lsof-broken'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  return { root, home, stub, log: path.join(root, 'launchctl.log'), started: path.join(root, 'started.pids') }
+}
+
+function makeInstall(fx, rel) {
+  const dir = path.join(fx.root, rel, 'connectors', 'whatsapp')
   fs.mkdirSync(path.join(dir, 'logs'), { recursive: true })
-  fs.copyFileSync(path.join(SCRIPTS, 'wa-fix.py'), path.join(dir, 'wa-fix.py'))
+  for (const f of ['wa-fix.py', 'wa-watchdog.sh']) fs.copyFileSync(path.join(SCRIPTS, f), path.join(dir, f))
   fs.writeFileSync(path.join(dir, 'daemon.mjs'), 'setInterval(() => {}, 1 << 30)\n')
+  fs.mkdirSync(path.join(dir, 'baileys_auth'), { recursive: true, mode: 0o700 })
   return dir
 }
 
-function startDaemon(dir) {
-  const child = spawn(process.execPath, ['daemon.mjs'], { cwd: dir, stdio: 'ignore' })
-  return child
+function writePlists(fx, label, dir) {
+  const la = path.join(fx.home, 'Library', 'LaunchAgents')
+  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+  const plist = (body) => `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>${body}</dict></plist>
+`
+  fs.writeFileSync(path.join(la, `${label}.plist`), plist(
+    `<key>Label</key><string>${label}</string>` +
+    `<key>ProgramArguments</key><array><string>/bin/bash</string><string>${esc(dir)}/run-daemon.sh</string></array>` +
+    `<key>WorkingDirectory</key><string>${esc(dir)}</string>`))
+  const wd = label.replace(/\.daemon$/, '.watchdog')
+  fs.writeFileSync(path.join(la, `${wd}.plist`), plist(
+    `<key>Label</key><string>${wd}</string>` +
+    `<key>ProgramArguments</key><array><string>/bin/bash</string><string>${esc(dir)}/wa-watchdog.sh</string></array>`))
 }
 
-async function waitAlive(child) {
+// launchd-like environment: no LANG, no LC_*, no WHATSAPP_* unless given.
+function env(fx, extra = {}) {
+  return {
+    PATH: `${fx.stub}:${path.dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`,
+    HOME: fx.home, TMPDIR: os.tmpdir(), STUB_LOG: fx.log, STUB_STARTED: fx.started, STUB_NODE: process.execPath,
+    ...extra,
+  }
+}
+
+function startDaemon(dir) {
+  return spawn(process.execPath, ['daemon.mjs'], { cwd: dir, stdio: 'ignore' })
+}
+
+async function waitAlive(pid) {
   for (let i = 0; i < 50; i++) {
-    const r = spawnSync('ps', ['-p', String(child.pid), '-o', 'command='], { encoding: 'utf8' })
-    if (r.stdout.includes('daemon.mjs')) return
+    const r = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' })
+    if (r.stdout.includes('daemon.mjs') || r.stdout.includes('tail')) return
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
-  throw new Error('fake daemon did not start')
+  throw new Error(`process ${pid} did not start`)
 }
 
-function env(root, label) {
-  const stubBin = path.join(root, 'stub-bin')
-  fs.mkdirSync(stubBin, { recursive: true })
-  // launchd knows nothing about these test labels: force the cwd path.
-  fs.writeFileSync(path.join(stubBin, 'launchctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
-  return { ...process.env, PATH: `${stubBin}:${process.env.PATH}`, HOME: path.join(root, 'home'), WHATSAPP_DAEMON_LABEL: label }
-}
-
-function daemonPid(dir, e) {
-  const code = "import importlib.util,sys\nspec=importlib.util.spec_from_file_location('wa_fix',sys.argv[1])\nwa=importlib.util.module_from_spec(spec);spec.loader.exec_module(wa)\nprint(wa._daemon_pid())\n"
-  const r = spawnSync('python3', ['-c', code, path.join(dir, 'wa-fix.py')], { env: e, encoding: 'utf8', timeout: 30000 })
+function pyEval(dir, e, expr, wafix = path.join(dir, 'wa-fix.py')) {
+  const code = "import importlib.util,sys\nspec=importlib.util.spec_from_file_location('wa_fix',sys.argv[1])\nwa=importlib.util.module_from_spec(spec);spec.loader.exec_module(wa)\nprint(eval(sys.argv[2]))\n"
+  const r = spawnSync('python3', ['-c', code, wafix, expr], { env: e, encoding: 'utf8', timeout: 60000 })
   assert.equal(r.status, 0, r.stderr)
   return r.stdout.trim()
 }
+
+const daemonPid = (dir, e, wafix) => pyEval(dir, e, 'wa._daemon_pid()', wafix)
 
 function doctor(dir, e) {
   const r = spawnSync('python3', [path.join(dir, 'wa-fix.py'), 'doctor', '--json'], { cwd: dir, env: e, encoding: 'utf8', timeout: 60000 })
@@ -54,64 +112,297 @@ function doctor(dir, e) {
   return Object.fromEntries(json.checks.map((c) => [c.name, c]))
 }
 
-function watchdogPid(dir) {
-  // Run the watchdog's own PID-resolution block, unchanged, against this install.
-  const src = fs.readFileSync(path.join(SCRIPTS, 'wa-watchdog.sh'), 'utf8')
-  const start = src.indexOf('SELF_DIR=')
-  const end = src.indexOf('\n', src.indexOf('[ -z "$PID" ] && PID="$(pgrep'))
-  assert.ok(start > 0 && end > start, 'watchdog PID block not found')
-  const script = `SCRIPT_DIR=${JSON.stringify(dir)}\nLOCK_FILE="$SCRIPT_DIR/.daemon.lock"\n${src.slice(start, end)}\nprintf '%s' "$PID"\n`
-  const r = spawnSync('/bin/bash', ['-c', script], { encoding: 'utf8', timeout: 30000 })
-  assert.equal(r.status, 0, r.stderr)
-  return r.stdout.trim()
+function wafix(dir, e, ...args) {
+  return spawnSync('python3', [path.join(dir, 'wa-fix.py'), ...args], { cwd: dir, env: e, encoding: 'utf8', timeout: 120000, input: '' })
 }
 
-test('F3: with both installs alive, each resolves only its own daemon (wa-fix, doctor, watchdog)', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-f3-'))
-  // Support first, so pgrep lists its lower PID first: a name-only match picks it.
-  const soporte = makeInstall(root, 'soporte')
-  const personal = makeInstall(root, 'personal')
+function block(src, name) {
+  const a = src.indexOf(`# >>> ${name}`)
+  const b = src.indexOf(`# <<< ${name}`)
+  assert.ok(a >= 0 && b > a, `watchdog block ${name} not found`)
+  return src.slice(a, src.indexOf('\n', b) + 1)
+}
+
+// Run the watchdog's own identity + PID blocks, unchanged, against an install.
+function watchdog(dir, e) {
+  const src = fs.readFileSync(path.join(SCRIPTS, 'wa-watchdog.sh'), 'utf8')
+  const script = `set -u\nSCRIPT_DIR=${JSON.stringify(dir)}\nLOCK_FILE="$SCRIPT_DIR/.daemon.lock"\n` +
+    block(src, 'install-identity') + block(src, 'pid-resolution') +
+    `printf '%s|%s|%s|%s' "$PID" "$CWD_UNKNOWN" "$DAEMON_LABEL" "$DAEMON_LABEL_VERIFIED"\n`
+  const r = spawnSync('/bin/bash', ['-c', script], { env: e, encoding: 'utf8', timeout: 60000 })
+  assert.equal(r.status, 0, r.stderr)
+  const [pid, unknown, label, verified] = r.stdout.split('|')
+  return { pid, unknown, label, verified }
+}
+
+// The whole watchdog, as launchd runs it (minus mail: no channel configured).
+function runWatchdog(dir, e) {
+  return spawnSync('/bin/bash', [path.join(dir, 'wa-watchdog.sh')], { cwd: dir, env: e, encoding: 'utf8', timeout: 120000 })
+}
+
+const calls = (fx) => (fs.existsSync(fx.log) ? fs.readFileSync(fx.log, 'utf8') : '')
+const actions = (fx) => calls(fx).split('\n').filter((l) => /^(kickstart|load|unload|bootout|bootstrap)/.test(l))
+
+function cleanup(fx, procs) {
+  for (const p of procs) { try { p.kill('SIGKILL') } catch {} }
+  if (fs.existsSync(fx.started)) {
+    for (const pid of fs.readFileSync(fx.started, 'utf8').split(/\s+/).filter(Boolean)) {
+      try { process.kill(Number(pid), 'SIGKILL') } catch {}
+    }
+  }
+  fs.rmSync(fx.root, { recursive: true, force: true })
+}
+
+test('F3: with both installs alive, each resolves only its own daemon and label (wa-fix, doctor, watchdog)', async () => {
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const personal = makeInstall(fx, 'personal')
+  writePlists(fx, SOPORTE_LABEL, soporte)
+  writePlists(fx, DEFAULT_LABEL, personal)
   const sp = startDaemon(soporte)
   const pp = startDaemon(personal)
   try {
-    await waitAlive(sp); await waitAlive(pp)
-    assert.ok(sp.pid < pp.pid)
-    const eP = env(root, 'test.f3.personal.daemon')
-    const eS = env(root, 'test.f3.soporte.daemon')
-    assert.equal(daemonPid(personal, eP), String(pp.pid))
-    assert.equal(daemonPid(soporte, eS), String(sp.pid))
-    assert.equal(watchdogPid(personal), String(pp.pid))
-    assert.equal(watchdogPid(soporte), String(sp.pid))
+    await waitAlive(sp.pid); await waitAlive(pp.pid)
+    const e = env(fx)
+    assert.equal(daemonPid(personal, e), String(pp.pid))
+    assert.equal(daemonPid(soporte, e), String(sp.pid))
+    assert.equal(pyEval(soporte, e, 'wa.DAEMON_LABEL'), SOPORTE_LABEL)
+    assert.equal(pyEval(personal, e, 'wa.DAEMON_LABEL'), DEFAULT_LABEL)
+    assert.deepEqual(watchdog(personal, e), { pid: String(pp.pid), unknown: '', label: DEFAULT_LABEL, verified: '1' })
+    assert.deepEqual(watchdog(soporte, e), { pid: String(sp.pid), unknown: '', label: SOPORTE_LABEL, verified: '1' })
     // A lock that names the other install's PID is never accepted.
     fs.writeFileSync(path.join(personal, '.daemon.lock'), String(sp.pid))
-    assert.equal(daemonPid(personal, eP), String(pp.pid))
-    assert.equal(watchdogPid(personal), String(pp.pid))
+    assert.equal(daemonPid(personal, e), String(pp.pid))
+    assert.equal(watchdog(personal, e).pid, String(pp.pid))
     // Doctor is green on process and lock with both alive.
     fs.writeFileSync(path.join(personal, '.daemon.lock'), String(pp.pid))
-    const checks = doctor(personal, eP)
+    const checks = doctor(personal, e)
     assert.equal(checks['daemon-process'].status, 'PASS', checks['daemon-process'].detail)
     assert.match(checks['daemon-process'].detail, new RegExp(`PID ${pp.pid}\\b`))
     assert.equal(checks['daemon-lock'].status, 'PASS', checks['daemon-lock'].detail)
+    assert.equal(checks['launchd-plist'].status, 'PASS', checks['launchd-plist'].detail)
   } finally {
-    sp.kill('SIGKILL'); pp.kill('SIGKILL')
-    fs.rmSync(root, { recursive: true, force: true })
+    cleanup(fx, [sp, pp])
   }
 })
 
 test('F3: with only the personal daemon alive, the support install sees no daemon', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-f3-'))
-  const soporte = makeInstall(root, 'soporte')
-  const personal = makeInstall(root, 'personal')
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const personal = makeInstall(fx, 'personal')
+  writePlists(fx, SOPORTE_LABEL, soporte)
+  writePlists(fx, DEFAULT_LABEL, personal)
   const pp = startDaemon(personal)
   try {
-    await waitAlive(pp)
-    assert.equal(daemonPid(personal, env(root, 'test.f3.personal.daemon')), String(pp.pid))
-    assert.equal(daemonPid(soporte, env(root, 'test.f3.soporte.daemon')), 'None')
-    assert.equal(watchdogPid(soporte), '')
-    const checks = doctor(soporte, env(root, 'test.f3.soporte.daemon'))
-    assert.equal(checks['daemon-process'].status, 'FAIL')
+    await waitAlive(pp.pid)
+    const e = env(fx)
+    assert.equal(daemonPid(personal, e), String(pp.pid))
+    assert.equal(daemonPid(soporte, e), 'None')
+    assert.equal(watchdog(soporte, e).pid, '')
+    assert.equal(doctor(soporte, e)['daemon-process'].status, 'FAIL')
   } finally {
-    pp.kill('SIGKILL')
-    fs.rmSync(root, { recursive: true, force: true })
+    cleanup(fx, [pp])
+  }
+})
+
+test('R8 P1-1: non-ASCII install path, no locale: each install still finds its own daemon', async () => {
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const personal = makeInstall(fx, 'José Núñez ⚙️ Meta')
+  writePlists(fx, SOPORTE_LABEL, soporte)
+  writePlists(fx, DEFAULT_LABEL, personal)
+  const sp = startDaemon(soporte)
+  const pp = startDaemon(personal)
+  try {
+    await waitAlive(sp.pid); await waitAlive(pp.pid)
+    // PYTHONCOERCECLOCALE=0: without it Python quietly exports a UTF-8
+    // LC_CTYPE to its children and would hide a missing locale on lsof.
+    const e = env(fx, { PYTHONCOERCECLOCALE: '0' })
+    assert.equal(daemonPid(personal, e), String(pp.pid))
+    assert.equal(daemonPid(soporte, e), String(sp.pid))
+    assert.equal(watchdog(personal, e).pid, String(pp.pid))
+    assert.equal(watchdog(personal, e).label, DEFAULT_LABEL)
+    assert.equal(doctor(personal, e)['daemon-process'].status, 'PASS')
+  } finally {
+    cleanup(fx, [sp, pp])
+  }
+})
+
+test('R8 P1-1: same folder spelled with other capitals (case-insensitive disk)', async (t) => {
+  const fx = fixture()
+  const personal = makeInstall(fx, 'Caso')
+  if (!fs.existsSync(path.join(fx.root, 'CASO'))) { cleanup(fx, []); t.skip('case-sensitive volume'); return }
+  writePlists(fx, DEFAULT_LABEL, personal)
+  const pp = startDaemon(personal)
+  try {
+    await waitAlive(pp.pid)
+    const upper = path.join(fx.root, 'CASO', 'connectors', 'whatsapp')
+    const e = env(fx)
+    assert.equal(daemonPid(upper, e, path.join(upper, 'wa-fix.py')), String(pp.pid))
+    assert.equal(watchdog(upper, e).pid, String(pp.pid))
+  } finally {
+    cleanup(fx, [pp])
+  }
+})
+
+test('R8 P1-2: an install with no plist of its own never touches the default label (fix, repair, watchdog)', async () => {
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const personal = makeInstall(fx, 'personal')
+  writePlists(fx, DEFAULT_LABEL, personal) // only the personal install has launchd jobs
+  const pp = startDaemon(personal)
+  try {
+    await waitAlive(pp.pid)
+    for (const e of [env(fx), env(fx, { WHATSAPP_DAEMON_LABEL: DEFAULT_LABEL })]) {
+      fs.rmSync(fx.log, { force: true })
+      assert.equal(pyEval(soporte, e, 'wa.DAEMON_LABEL_VERIFIED'), 'False')
+      const checks = doctor(soporte, e)
+      assert.equal(checks['daemon-process'].status, 'FAIL')
+      assert.equal(checks['launchd-plist'].status, 'FAIL')
+      assert.match(checks['launchd-plist'].detail, /another install/)
+      const fix = wafix(soporte, e, 'fix', '--quiet')
+      assert.notEqual(fix.status, null, fix.stderr)
+      const rep = wafix(soporte, e, 'repair', '--yes')
+      assert.equal(rep.status, 2, rep.stdout + rep.stderr)
+      assert.match(rep.stdout, /refusing to touch/)
+      const wd = runWatchdog(soporte, e)
+      assert.equal(wd.status, 0, wd.stderr)
+      assert.deepEqual(actions(fx), [], `launchctl actions from the support install: ${calls(fx)}`)
+      assert.match(fs.readFileSync(path.join(soporte, 'logs', 'watchdog.log'), 'utf8'), /refusing to kickstart/)
+    }
+    assert.ok(fs.existsSync(path.join(soporte, 'baileys_auth')), 'repair must not wipe anything when it refuses')
+    process.kill(pp.pid, 0) // the personal daemon is untouched
+  } finally {
+    cleanup(fx, [pp])
+  }
+})
+
+test('R8 P1-2: with its own plist and no env vars, the support install restarts ITS label', async () => {
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const personal = makeInstall(fx, 'personal')
+  writePlists(fx, SOPORTE_LABEL, soporte)
+  writePlists(fx, DEFAULT_LABEL, personal)
+  const pp = startDaemon(personal)
+  try {
+    await waitAlive(pp.pid)
+    const e = env(fx, { STUB_START_DIR: soporte, WHATSAPP_DAEMON_LABEL: DEFAULT_LABEL })
+    const fix = wafix(soporte, e, 'fix', '--quiet')
+    assert.notEqual(fix.status, null, fix.stderr)
+    const acts = actions(fx)
+    assert.ok(acts.some((l) => l.startsWith('kickstart') && l.endsWith(`/${SOPORTE_LABEL}`)), calls(fx))
+    assert.ok(acts.every((l) => !l.includes(`/${DEFAULT_LABEL}`) && !l.includes(`${DEFAULT_LABEL}.plist`)), calls(fx))
+    process.kill(pp.pid, 0)
+  } finally {
+    cleanup(fx, [pp])
+  }
+})
+
+test('R8 P2-1: lsof failing is "unknown", never a restart; launchd PID of the verified label still proves identity', async () => {
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const personal = makeInstall(fx, 'personal')
+  writePlists(fx, SOPORTE_LABEL, soporte)
+  writePlists(fx, DEFAULT_LABEL, personal)
+  const pp = startDaemon(personal)
+  try {
+    await waitAlive(pp.pid)
+    const broken = path.join(fx.stub, 'lsof-broken')
+    // launchd vouches for the personal daemon under the personal label.
+    const eP = env(fx, { WA_LSOF_BIN: broken, STUB_LIST_LABEL: DEFAULT_LABEL, STUB_LIST_PID: String(pp.pid) })
+    assert.equal(daemonPid(personal, eP), String(pp.pid))
+    assert.equal(watchdog(personal, eP).pid, String(pp.pid))
+    assert.equal(doctor(personal, eP)['daemon-process'].status, 'PASS')
+    // The support install cannot tell whose that daemon.mjs is: WARN, no restart.
+    const eS = env(fx, { WA_LSOF_BIN: broken })
+    // (Other daemon.mjs processes on this machine are unknown too; only read here.)
+    const [scanPid, scanUnknown] = JSON.parse(pyEval(soporte, eS, 'json.dumps(wa._daemon_scan())'.replace('json', '__import__("json")')))
+    assert.equal(scanPid, null)
+    assert.ok(scanUnknown.includes(pp.pid), String(scanUnknown))
+    const w = watchdog(soporte, eS)
+    assert.equal(w.pid, '')
+    assert.ok(w.unknown.split(' ').includes(String(pp.pid)), w.unknown)
+    const checks = doctor(soporte, eS)
+    assert.equal(checks['daemon-process'].status, 'WARN', checks['daemon-process'].detail)
+    fs.rmSync(fx.log, { force: true })
+    wafix(soporte, eS, 'fix', '--quiet')
+    const wd = runWatchdog(soporte, eS)
+    assert.equal(wd.status, 0, wd.stderr)
+    assert.deepEqual(actions(fx), [], calls(fx))
+    assert.match(fs.readFileSync(path.join(soporte, 'logs', 'watchdog.log'), 'utf8'), /cannot tell whether/)
+    process.kill(pp.pid, 0)
+  } finally {
+    cleanup(fx, [pp])
+  }
+})
+
+test('R8 P2-3: launchd naming another install\'s PID for our label is not trusted', async () => {
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const personal = makeInstall(fx, 'personal')
+  writePlists(fx, SOPORTE_LABEL, soporte)
+  writePlists(fx, DEFAULT_LABEL, personal)
+  const sp = startDaemon(soporte)
+  const pp = startDaemon(personal)
+  try {
+    await waitAlive(sp.pid); await waitAlive(pp.pid)
+    const e = env(fx, { STUB_LIST_LABEL: DEFAULT_LABEL, STUB_LIST_PID: String(sp.pid) })
+    assert.equal(daemonPid(personal, e), String(pp.pid))
+    assert.equal(watchdog(personal, e).pid, String(pp.pid))
+  } finally {
+    cleanup(fx, [sp, pp])
+  }
+})
+
+test('R8 P3-1/P2-2: a non-node process mentioning daemon.mjs is not a daemon; a lock on a reused PID is stale', async () => {
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const personal = makeInstall(fx, 'personal')
+  writePlists(fx, SOPORTE_LABEL, soporte)
+  writePlists(fx, DEFAULT_LABEL, personal)
+  const tail = spawn('tail', ['-f', 'daemon.mjs'], { cwd: soporte, stdio: 'ignore' })
+  const pp = startDaemon(personal)
+  try {
+    await waitAlive(tail.pid); await waitAlive(pp.pid)
+    const e = env(fx)
+    assert.equal(daemonPid(soporte, e), 'None')
+    assert.equal(watchdog(soporte, e).pid, '')
+    // Lock names a live PID that is the other install's daemon.
+    fs.writeFileSync(path.join(soporte, '.daemon.lock'), String(pp.pid))
+    const lock = doctor(soporte, e)['daemon-lock']
+    assert.equal(lock.status, 'FAIL', lock.detail)
+    assert.equal(pyEval(soporte, e, 'wa._fix_remove_stale_lock()[0]'), 'True')
+    assert.ok(!fs.existsSync(path.join(soporte, '.daemon.lock')))
+    process.kill(pp.pid, 0)
+  } finally {
+    cleanup(fx, [tail, pp])
+  }
+})
+
+test('R8 P1-2: the updater installed in one connector folder refuses to act on the install another label points at', async () => {
+  const { createUpdateFixture, cleanupFixture, assertIsolatedDoubles } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    // A second install (support) with its own copy of update.sh, run with the
+    // labels in the environment pointing at the first install.
+    const other = path.join(f.home, 'soporte', 'connectors', 'whatsapp')
+    fs.mkdirSync(other, { recursive: true })
+    for (const name of ['daemon.mjs', 'wa-fix.py']) fs.copyFileSync(path.join(SCRIPTS, name), path.join(other, name))
+    fs.copyFileSync(path.join(SCRIPTS, '..', 'update.sh'), path.join(other, 'update.sh'))
+    assertIsolatedDoubles(f)
+    for (const extra of [['--rollback'], []]) {
+      fs.writeFileSync(f.log, '')
+      const r = spawnSync('/bin/bash', [path.join(other, 'update.sh'), ...extra], { env: f.env, encoding: 'utf8', input: '', timeout: 30000 })
+      assert.equal(r.status, 1, r.stdout + r.stderr)
+      assert.match(r.stderr, /refusing to touch another install/)
+      assert.doesNotMatch(fs.readFileSync(f.log, 'utf8'), /launchctl/)
+    }
+    // Its own copy, inside the install the label points at, still runs.
+    fs.writeFileSync(path.join(f.scriptsDir, 'daemon.mjs'), '')
+    fs.writeFileSync(path.join(f.scriptsDir, 'wa-fix.py'), '')
+    const own = spawnSync('/bin/bash', [f.installScript, '--rollback'], { env: f.env, encoding: 'utf8', input: '', timeout: 30000 })
+    assert.doesNotMatch(own.stderr, /refusing to touch another install/)
+  } finally {
+    cleanupFixture(f)
   }
 })

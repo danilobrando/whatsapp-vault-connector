@@ -32,7 +32,40 @@ MUTE_FILE="$SCRIPT_DIR/.wa-mute"
 LAST_RUN="$SCRIPT_DIR/.wa-watchdog-last-run"
 LOCK_FILE="$SCRIPT_DIR/.daemon.lock"
 LOGFILE="$SCRIPT_DIR/logs/watchdog.log"
-DAEMON_LABEL="${WHATSAPP_DAEMON_LABEL:-com.whatsapp-connector.daemon}"
+# >>> install-identity (kept as one block: scripts/test/instance-pid-f3.test.mjs runs it)
+# This install's launchd jobs, found by what they run, not by their name.
+# Several installs can share a Mac; the label used to come only from
+# WHATSAPP_DAEMON_LABEL with the personal install's label as default, so a
+# second install's watchdog run by hand kickstarted the personal daemon.
+# Line 1: daemon label whose plist WorkingDirectory is this dir.
+# Line 2: plist that runs this dir's wa-watchdog.sh.
+_FOUND="$(python3 -c '
+import os, sys, glob, plistlib
+d = sys.argv[1]; la = os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
+def same(a, b):
+    try: return os.path.samefile(a, b)
+    except (OSError, ValueError): return False
+dl = wp = ""
+for p in sorted(glob.glob(os.path.join(la, "*.plist"))):
+    try: x = plistlib.load(open(p, "rb"))
+    except Exception: continue
+    if not isinstance(x, dict) or not isinstance(x.get("Label"), str): continue
+    args = [a for a in (x.get("ProgramArguments") or []) if isinstance(a, str)]
+    wd = x.get("WorkingDirectory")
+    if not dl and isinstance(wd, str) and any(a.endswith(("run-daemon.sh", "daemon.mjs")) for a in args) and same(wd, d):
+        dl = x["Label"]
+    if not wp and any(a.endswith("wa-watchdog.sh") and same(a, os.path.join(d, "wa-watchdog.sh")) for a in args):
+        wp = p
+print(dl); print(wp)
+' "$SCRIPT_DIR" 2>/dev/null || true)"
+_FOUND_LABEL="$(printf '%s\n' "$_FOUND" | sed -n 1p)"
+_FOUND_WD_PLIST="$(printf '%s\n' "$_FOUND" | sed -n 2p)"
+if [ -n "$_FOUND_LABEL" ]; then
+  DAEMON_LABEL="$_FOUND_LABEL"; DAEMON_LABEL_VERIFIED=1
+else
+  DAEMON_LABEL="${WHATSAPP_DAEMON_LABEL:-com.whatsapp-connector.daemon}"; DAEMON_LABEL_VERIFIED=0
+fi
+# <<< install-identity
 
 # Unified with wa-fix.py's STALE_SECONDS. Two watchdogs disagreeing about what
 # "stale" means is worse than one.
@@ -73,7 +106,7 @@ MAIL_SENDER="${WA_MAIL_SENDER:-}"
 # launchd injects them from the watchdog plist and a shell does not. Reading the
 # plist here means a manual test exercises the SAME channel the scheduled job
 # will use — otherwise the drill proves nothing about the real path.
-WATCHDOG_PLIST="${WA_WATCHDOG_PLIST:-$HOME/Library/LaunchAgents/${DAEMON_LABEL%.daemon}.watchdog.plist}"
+WATCHDOG_PLIST="${WA_WATCHDOG_PLIST:-${_FOUND_WD_PLIST:-$HOME/Library/LaunchAgents/${DAEMON_LABEL%.daemon}.watchdog.plist}}"
 if [ -z "$ALERT_TO$ALERT_CMD" ] && [ -f "$WATCHDOG_PLIST" ]; then
   _plist_env() {
     /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$1" "$WATCHDOG_PLIST" 2>/dev/null || echo ''
@@ -138,25 +171,55 @@ fi
 # ── Job 1: liveness ──────────────────────────────────────────────────────────
 KICKED=0
 REASON="ok"
-# A PID is this install's daemon only if it runs daemon.mjs from THIS scripts
-# dir (launchd sets WorkingDirectory). Several installs can share a Mac; a
-# name-only match let one install's watchdog SIGTERM the other's daemon.
-SELF_DIR="$(cd "$SCRIPT_DIR" && pwd -P)"
-is_our_daemon() {
-  local p="$1" cwd
-  [ -n "$p" ] || return 1
-  ps -p "$p" -o command= 2>/dev/null | grep -q "daemon.mjs" || return 1
-  cwd="$(lsof -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
-  [ -n "$cwd" ] && [ "$(cd "$cwd" 2>/dev/null && pwd -P)" = "$SELF_DIR" ]
+# >>> pid-resolution (kept as one block: scripts/test/instance-pid-f3.test.mjs runs it)
+# A PID is this install's daemon only if it is node running daemon.mjs from
+# THIS scripts dir (launchd sets WorkingDirectory). Several installs can share
+# a Mac; a name-only match let one install's watchdog SIGTERM the other's
+# daemon. Directories are compared by identity (-ef), never by spelling: lsof
+# escapes non-ASCII bytes without a UTF-8 locale (launchd sets none) and
+# reports case differently from pwd.
+LSOF_BIN="${WA_LSOF_BIN:-/usr/sbin/lsof}"
+[ -x "$LSOF_BIN" ] || LSOF_BIN="lsof"
+launchd_pid() {
+  [ "$DAEMON_LABEL_VERIFIED" = 1 ] || return 0
+  launchctl list "$DAEMON_LABEL" 2>/dev/null | sed -n 's/.*"PID" = \([0-9][0-9]*\);.*/\1/p' | head -1
 }
-PID="$(cat "$LOCK_FILE" 2>/dev/null || true)"
-is_our_daemon "$PID" || PID=""
-[ -z "$PID" ] && PID="$(pgrep -f daemon.mjs 2>/dev/null | while read -r p; do is_our_daemon "$p" && echo "$p" && break; done)"
+# Prints ours | other | unknown. "unknown" (cwd unreadable) never restarts.
+daemon_identity() {
+  local p="$1" args first cwd
+  case "$p" in ''|*[!0-9]*) echo other; return 0;; esac
+  args="$(ps -p "$p" -o args= 2>/dev/null)" || { echo other; return 0; }
+  first="${args%% *}"; first="${first##*/}"
+  case "$first" in node*) ;; *) echo other; return 0;; esac
+  case " $args " in *" daemon.mjs "*|*"/daemon.mjs "*) ;; *) echo other; return 0;; esac
+  cwd="$(LC_ALL=en_US.UTF-8 "$LSOF_BIN" -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+  if [ -n "$cwd" ] && [ -e "$cwd" ]; then
+    if [ "$cwd" -ef "$SCRIPT_DIR" ]; then echo ours; else echo other; fi
+    return 0
+  fi
+  if [ "$(launchd_pid)" = "$p" ]; then echo ours; else echo unknown; fi
+}
+PID=""
+CWD_UNKNOWN=""
+for _cand in "$(head -c 32 "$LOCK_FILE" 2>/dev/null | tr -cd '0-9')" $(launchd_pid) $(pgrep -f daemon.mjs 2>/dev/null); do
+  case "$(daemon_identity "$_cand")" in
+    ours) PID="$_cand"; break ;;
+    unknown) CWD_UNKNOWN="${CWD_UNKNOWN:+$CWD_UNKNOWN }$_cand" ;;
+  esac
+done
+# <<< pid-resolution
 
 restart_daemon() {
   if [ "$KICKSTARTS_24H" -ge "$KICKSTART_BREAKER" ]; then
     REASON="circuit_breaker"
     log "CIRCUIT BREAKER: ${KICKSTARTS_24H} kickstarts in 24h — refusing to restart again"
+    return 1
+  fi
+  if [ "$DAEMON_LABEL_VERIFIED" != 1 ]; then
+    # No plist points at this install: the label (env or default) may be
+    # another install's. Kickstarting it would restart someone else's daemon.
+    REASON="label_unverified"
+    log "no launchd job runs $SCRIPT_DIR; refusing to kickstart '$DAEMON_LABEL'"
     return 1
   fi
   if [ -n "${1:-}" ]; then
@@ -174,7 +237,9 @@ restart_daemon() {
   return 0
 }
 
-if [ -z "$PID" ]; then
+if [ -z "$PID" ] && [ -n "$CWD_UNKNOWN" ]; then
+  REASON="cwd_unknown"; log "cannot tell whether daemon.mjs PID(s) $CWD_UNKNOWN are this install's (lsof gave no cwd); not restarting"
+elif [ -z "$PID" ]; then
   REASON="daemon_dead"; log "daemon NOT running; restart"; restart_daemon ""
 elif [ -f "$HEARTBEAT" ]; then
   MTIME="$(stat -f %m "$HEARTBEAT" 2>/dev/null || stat -c %Y "$HEARTBEAT" 2>/dev/null || echo 0)"

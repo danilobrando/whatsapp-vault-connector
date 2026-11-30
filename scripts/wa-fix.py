@@ -58,11 +58,86 @@ def _pkg_version() -> str:
 __version__ = _pkg_version()
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-# launchd labels. The installer writes these into the plist files; defaults
-# match what install.sh uses out of the box. Override with env vars if you
-# customized labels (e.g. multi-user machine, multiple installs).
-DAEMON_LABEL = os.environ.get("WHATSAPP_DAEMON_LABEL", "com.whatsapp-connector.daemon")
-WATCHDOG_LABEL = os.environ.get("WHATSAPP_WATCHDOG_LABEL", "com.whatsapp-connector.watchdog")
+LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
+DEFAULT_DAEMON_LABEL = "com.whatsapp-connector.daemon"
+DEFAULT_WATCHDOG_LABEL = "com.whatsapp-connector.watchdog"
+
+
+def _same_path(a, b) -> bool | None:
+    """Same file/directory by identity (inode), not by spelling. None if unknown."""
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return None
+
+
+def _discover_plists() -> tuple[tuple[str, Path] | None, tuple[str, Path] | None]:
+    """Find THIS install's launchd jobs by what they run, not by their name.
+
+    Several installs can share a Mac (a personal account and a support
+    account). The label used to come only from WHATSAPP_DAEMON_LABEL with the
+    personal install's label as default, so a second install invoked without
+    that variable (session hook, skill, the watchdog alert's own command)
+    restarted or unloaded the personal install's daemon. The daemon plist is
+    the one whose WorkingDirectory is this scripts dir; the watchdog plist is
+    the one that runs this dir's wa-watchdog.sh.
+    """
+    daemon = watchdog = None
+    try:
+        plists = sorted(LAUNCH_AGENTS.glob("*.plist"))
+    except OSError:
+        plists = []
+    import plistlib
+    for p in plists:
+        try:
+            d = plistlib.loads(p.read_bytes())
+        except Exception:
+            continue
+        if not isinstance(d, dict) or not isinstance(d.get("Label"), str):
+            continue
+        args = [a for a in (d.get("ProgramArguments") or []) if isinstance(a, str)]
+        wd = d.get("WorkingDirectory")
+        if (daemon is None and isinstance(wd, str)
+                and any(a.endswith("run-daemon.sh") or a.endswith("daemon.mjs") for a in args)
+                and _same_path(wd, SCRIPT_DIR)):
+            daemon = (d["Label"], p)
+        if (watchdog is None
+                and any(a.endswith("wa-watchdog.sh") and _same_path(a, SCRIPT_DIR / "wa-watchdog.sh")
+                        for a in args)):
+            watchdog = (d["Label"], p)
+    return daemon, watchdog
+
+
+_FOUND_DAEMON, _FOUND_WATCHDOG = _discover_plists()
+_ENV_DAEMON_LABEL = os.environ.get("WHATSAPP_DAEMON_LABEL")
+# True only when a plist pointing at THIS install backs the label. Every
+# launchctl action (kickstart, load, unload) requires it.
+DAEMON_LABEL_VERIFIED = _FOUND_DAEMON is not None
+if _FOUND_DAEMON is not None:
+    DAEMON_LABEL, LAUNCHD_PLIST = _FOUND_DAEMON
+else:
+    DAEMON_LABEL = _ENV_DAEMON_LABEL or DEFAULT_DAEMON_LABEL
+    LAUNCHD_PLIST = LAUNCH_AGENTS / f"{DAEMON_LABEL}.plist"
+WATCHDOG_LABEL = (_FOUND_WATCHDOG[0] if _FOUND_WATCHDOG
+                  else os.environ.get("WHATSAPP_WATCHDOG_LABEL", DEFAULT_WATCHDOG_LABEL))
+WATCHDOG_PLIST = (_FOUND_WATCHDOG[1] if _FOUND_WATCHDOG
+                  else LAUNCH_AGENTS / f"{WATCHDOG_LABEL}.plist")
+
+
+def _label_refusal() -> str | None:
+    """Why a launchctl action on DAEMON_LABEL must not run, or None if it may."""
+    if DAEMON_LABEL_VERIFIED:
+        return None
+    where = ""
+    if LAUNCHD_PLIST.is_file():
+        try:
+            import plistlib
+            wd = plistlib.loads(LAUNCHD_PLIST.read_bytes()).get("WorkingDirectory")
+            where = f" It belongs to another install ({wd})." if wd else ""
+        except Exception:
+            pass
+    return (f"No launchd job runs this install ({SCRIPT_DIR}); refusing to touch "
+            f"'{DAEMON_LABEL}'.{where} Re-run this install's install.sh to recreate its plist.")
 HEARTBEAT_FILE = SCRIPT_DIR / ".daemon_heartbeat"
 AUDIT_FILE = SCRIPT_DIR / "audit.jsonl"
 
@@ -99,7 +174,6 @@ LOG_FILE = SCRIPT_DIR / "logs" / "daemon.log"
 STDERR_FILE = SCRIPT_DIR / "logs" / "daemon-stderr.log"
 STDOUT_FILE = SCRIPT_DIR / "logs" / "daemon-stdout.log"
 MSGSTORE_FILE = SCRIPT_DIR / ".message_store.json"
-LAUNCHD_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{DAEMON_LABEL}.plist"
 
 HEARTBEAT_STALE_SECONDS = 60   # 6× the new 10s heartbeat interval (was 90s for 30s interval)
 HEARTBEAT_SATURATED_SECONDS = 300  # main loop sluggish but daemon likely still alive
@@ -141,43 +215,81 @@ class CheckResult:
         self.fix_manual = fix_manual
 
 
-def _pid_cwd(pid: int) -> Path | None:
-    """Real working directory of a process, or None if it cannot be read."""
+# Where lsof lives on every macOS; WA_LSOF_BIN exists so tests can simulate
+# a missing or failing lsof.
+LSOF_BIN = os.environ.get("WA_LSOF_BIN") or ("/usr/sbin/lsof" if Path("/usr/sbin/lsof").exists() else "lsof")
+OURS, NOT_OURS, UNKNOWN_OWNER = "ours", "not_ours", "unknown"
+
+
+def _pid_cwd(pid: int) -> str | None:
+    """Working directory of a process as lsof prints it, or None.
+
+    lsof escapes non-ASCII bytes (\\xe2...) unless it runs with a UTF-8
+    locale, and launchd jobs have no LANG. Force one, keep the raw bytes.
+    """
     try:
         out = subprocess.run(
-            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
-            capture_output=True, text=True, timeout=5,
+            [LSOF_BIN, "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True, timeout=5,
+            env={**os.environ, "LC_ALL": "en_US.UTF-8"},
         )
         for line in out.stdout.splitlines():
-            if line.startswith("n"):
-                return Path(line[1:]).resolve()
+            if line.startswith(b"n"):
+                return os.fsdecode(line[1:])
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
     return None
 
 
-def _is_our_daemon(pid: int) -> bool:
-    """True only for a daemon.mjs process running from THIS install.
+def _runs_daemon_mjs(pid: int) -> bool:
+    """True if the process is node running daemon.mjs (not an editor or a tail on it)."""
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
+                             capture_output=True, text=True, timeout=5,
+                             errors="surrogateescape")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if out.returncode != 0:
+        return False
+    toks = out.stdout.split()
+    if not toks or not os.path.basename(toks[0]).startswith("node"):
+        return False
+    return any(t == "daemon.mjs" or t.endswith("/daemon.mjs") for t in toks[1:])
+
+
+def _daemon_identity(pid: int) -> str:
+    """OURS, NOT_OURS or UNKNOWN_OWNER for a PID.
 
     Several installs can share a Mac (a personal account and a support
     account, each with its own LaunchAgent label and vault). Matching on the
     process name alone made one install's doctor/fix/repair report, kill or
     restart the other install's daemon. The daemon runs with WorkingDirectory
-    set to its scripts dir (launchd plist), so its cwd identifies the install.
+    set to its scripts dir (launchd plist), so its cwd identifies the install,
+    compared by identity (samefile), never by spelling: lsof and Path.resolve
+    disagree on case and on non-ASCII bytes.
+
+    If the cwd cannot be read, launchd's PID for this install's verified
+    label is still proof; otherwise the answer is UNKNOWN_OWNER, which never
+    triggers a restart.
     """
-    try:
-        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
-                             capture_output=True, text=True, timeout=5).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if "daemon.mjs" not in cmd:
-        return False
+    if not _runs_daemon_mjs(pid):
+        return NOT_OURS
     cwd = _pid_cwd(pid)
-    return cwd is not None and cwd == SCRIPT_DIR.resolve()
+    if cwd is not None and os.path.exists(cwd):
+        return OURS if _same_path(cwd, SCRIPT_DIR) else NOT_OURS
+    if DAEMON_LABEL_VERIFIED and _launchd_pid() == pid:
+        return OURS
+    return UNKNOWN_OWNER
+
+
+def _is_our_daemon(pid: int) -> bool:
+    return _daemon_identity(pid) == OURS
 
 
 def _launchd_pid() -> int | None:
-    """PID launchd reports for this install's own label, if any."""
+    """PID launchd reports for this install's own (verified) label, if any."""
+    if not DAEMON_LABEL_VERIFIED:
+        return None
     try:
         out = subprocess.run(["launchctl", "list", DAEMON_LABEL],
                              capture_output=True, text=True, timeout=5)
@@ -190,12 +302,12 @@ def _launchd_pid() -> int | None:
     return None
 
 
-def _daemon_pid() -> int | None:
-    """Return THIS install's daemon PID if running, else None.
+def _daemon_scan() -> tuple[int | None, list[int]]:
+    """(this install's daemon PID or None, daemon.mjs PIDs of unknown owner).
 
     Order: the install's own lock file, then launchd's PID for this install's
-    label, then any daemon.mjs process whose working directory is this
-    install. A daemon.mjs belonging to another install is never returned.
+    label, then any daemon.mjs process. A daemon.mjs belonging to another
+    install is never returned.
     """
     candidates: list[int] = []
     try:
@@ -213,13 +325,22 @@ def _daemon_pid() -> int | None:
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
     seen: set[int] = set()
+    unknown: list[int] = []
     for pid in candidates:
         if pid in seen:
             continue
         seen.add(pid)
-        if _is_our_daemon(pid):
-            return pid
-    return None
+        ident = _daemon_identity(pid)
+        if ident == OURS:
+            return pid, unknown
+        if ident == UNKNOWN_OWNER:
+            unknown.append(pid)
+    return None, unknown
+
+
+def _daemon_pid() -> int | None:
+    """Return THIS install's daemon PID if running, else None."""
+    return _daemon_scan()[0]
 
 
 def _read_heartbeat() -> tuple[dict | None, int | None]:
@@ -380,6 +501,9 @@ def _daemon_code_identity() -> tuple[str | None, str | None]:
 
 def _fix_kickstart_daemon() -> tuple[bool, str]:
     """Force launchd to restart the daemon. Idempotent."""
+    refusal = _label_refusal()
+    if refusal:
+        return False, refusal
     try:
         uid = os.getuid()
         subprocess.run(
@@ -405,6 +529,12 @@ def _fix_remove_stale_lock() -> tuple[bool, str]:
                 pid = int(LOCK_FILE.read_text().strip())
                 # Probe the PID
                 os.kill(pid, 0)
+                # Alive, but PIDs get reused (reboot, crash): a lock naming a
+                # process that is not this install's daemon is stale too.
+                if _daemon_identity(pid) == NOT_OURS:
+                    LOCK_FILE.unlink()
+                    return True, (f"Removed stale lock (PID {pid} is now another "
+                                  "process, not this install's daemon).")
                 return False, f"Lock claims PID {pid} is alive; not removing."
             except (ValueError, ProcessLookupError, PermissionError):
                 LOCK_FILE.unlink()
@@ -560,7 +690,13 @@ def run_checks() -> list[CheckResult]:
     results.append(_check_inbound_freshness(_hb_for_inbound))
 
     # 1. launchd plist
-    if not LAUNCHD_PLIST.is_file():
+    if not DAEMON_LABEL_VERIFIED and LAUNCHD_PLIST.is_file():
+        results.append(CheckResult(
+            FAIL, "launchd-plist",
+            _label_refusal() or "",
+            fix_manual=["Re-run this install's install.sh to recreate its own plist."],
+        ))
+    elif not LAUNCHD_PLIST.is_file():
         results.append(CheckResult(
             FAIL, "launchd-plist",
             f"{LAUNCHD_PLIST} missing. The daemon won't autostart at login.",
@@ -592,8 +728,17 @@ def run_checks() -> list[CheckResult]:
         results.append(CheckResult(PASS, "auth-dir", f"{AUTH_DIR.name}/ present"))
 
     # 3. Daemon process
-    pid = _daemon_pid()
-    if pid is None:
+    pid, unknown_owner = _daemon_scan()
+    if pid is None and unknown_owner:
+        # Could not read whose daemon.mjs these are (lsof failed). Restarting
+        # on a guess could kill a healthy daemon: report, never auto-fix.
+        results.append(CheckResult(
+            WARN, "daemon-process",
+            f"Could not tell whether daemon.mjs PID(s) {', '.join(map(str, unknown_owner))} "
+            "belong to this install (lsof gave no working directory). Not restarting.",
+            fix_manual=[f"Check by hand: /usr/sbin/lsof -a -p <PID> -d cwd  (this install: {SCRIPT_DIR})"],
+        ))
+    elif pid is None:
         results.append(CheckResult(
             FAIL, "daemon-process",
             "Daemon process is NOT running. Outgoing messages will fail.",
@@ -609,10 +754,19 @@ def run_checks() -> list[CheckResult]:
             try:
                 os.kill(lock_pid, 0)
                 # Lock PID is alive
-                if pid is None or lock_pid != pid:
+                lock_owner = OURS if lock_pid == pid else _daemon_identity(lock_pid)
+                if lock_owner == NOT_OURS:
+                    results.append(CheckResult(
+                        FAIL, "daemon-lock",
+                        f"Lock names PID {lock_pid}, which is not this install's daemon "
+                        "(reused PID or another install); blocks restart.",
+                        fix_auto=_fix_remove_stale_lock,
+                    ))
+                elif lock_pid != pid:
+                    running = f"PID {pid}" if pid is not None else "not confirmed running"
                     results.append(CheckResult(
                         WARN, "daemon-lock",
-                        f"Lock claims PID {lock_pid} but this install's daemon is PID {pid}.",
+                        f"Lock claims PID {lock_pid} but this install's daemon is {running}.",
                     ))
                 else:
                     results.append(CheckResult(PASS, "daemon-lock", f"matches PID {pid}"))
@@ -857,7 +1011,7 @@ def run_checks() -> list[CheckResult]:
     # missing alert channel is a finding, not a footnote. launchd jobs do not
     # inherit the shell environment, so the value has to be in the watchdog
     # plist — exporting it from .zshrc silently does nothing.
-    wd_plist = LAUNCHD_PLIST.parent / f"{DAEMON_LABEL.replace('.daemon', '.watchdog')}.plist"
+    wd_plist = WATCHDOG_PLIST
     chan = None
     if wd_plist.is_file():
         try:
@@ -1340,6 +1494,12 @@ def cmd_repair(args) -> int:
      12. Run doctor; report
     """
     print(f"whatsapp repair (v{__version__})\n")
+    refusal = _label_refusal()
+    if refusal:
+        # Repair unloads and reloads the daemon's launchd job. Without a
+        # plist that points at this install it would stop someone else's.
+        print(refusal)
+        return 2
     print("This will re-pair the daemon with your phone. You'll need to scan a QR code.")
     print(f"Backup: baileys_auth_pre_repair_<timestamp>/  (rollback by restoring this dir)")
     print()
