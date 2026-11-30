@@ -281,3 +281,44 @@ Un plist de una carpeta que ya no existe se puede reemplazar. Un plist ilegible 
 - `acquireLock`;
 - los P3 de F2.
 - La copia de Soporte tiene los guiones de R9: los de R10 no se instalaron, por la regla de no probar en vivo. Hasta actualizarla, Soporte se actualiza o reinstala solo con sus dos variables.
+
+## Ronda 11: archivos compartidos bajo ~/.claude (P1 de la revisión de R10), 30-nov
+
+La revisión de `02209ec` cerró los dos P2 y encontró un P1 que ya venía de antes. El lanzador MCP (`~/.claude/whatsapp-mcp.sh`), la skill `whatsapp-recovery` y la entrada `whatsapp` de `.mcp.json` tienen un solo nombre por Mac. Instalar o actualizar una segunda cuenta los dejaba apuntando a esa cuenta: el MCP de Danny leería y enviaría desde la cuenta Business.
+
+**Corrección mínima** (la completa es la ficha `--instance`):
+- `install.sh` y `update.sh` leen a qué carpeta apuntan el lanzador y la skill que ya existen. Reconocen las dos formas históricas del lanzador (`SCRIPTS_DIR="…"` en 3.x y `cd "…" && exec node` en 2.x) y la de la skill (`python3 "…/wa-fix.py"`).
+- Si es otra carpeta que existe, no los escriben, no registran la entrada MCP y avisan. La segunda instalación queda con su daemon, su watchdog y su vault, sin MCP ni skill propias.
+- El rollback de `update.sh` no guarda ni restaura los archivos de otra instalación. Así no devuelve una versión vieja si la instalación dueña se actualizó entretanto.
+- Un archivo sin forma reconocible, o que apunta a una carpeta que ya no existe, se reemplaza como antes.
+- La instalación dueña los sigue renovando; hay una prueba de eso.
+
+**P3 triviales cerrados:**
+- P3-2: un plist ilegible da «cannot be read; move or delete it», en `install.sh`, `update.sh` y `wa-fix`.
+- P3-3: el texto dice «No job, script or credential was changed», porque la carpeta del vault puede haberse creado.
+- P3-4: pruebas de un plist ajeno solo para el watchdog y de un plist ilegible.
+
+**Queda para 3.1.1:** P3-1, es decir, discos sin montar, carpetas inaccesibles y symlinks rotos tratados como libres.
+
+**Pruebas nuevas.** Todas en un HOME temporal con dos instalaciones: la personal, en una carpeta con emoji, es dueña de los archivos compartidos.
+- actualizar Soporte, con el lanzador 3.x y con el 2.12;
+- su rollback después de que la personal cambió su lanzador;
+- instalar Soporte con MCP;
+- la dueña sigue renovándolos.
+- Los archivos ajenos quedan byte a byte y `.mcp.json` no cambia.
+
+**Mutantes, todos en rojo:**
+- «lanzador compartido» en `update.sh` y en `install.sh`;
+- skill compartida en los dos;
+- registrar el MCP igual;
+- el rollback guarda el lanzador ajeno (primero salió verde, porque restauraba los mismos bytes; la prueba ahora cambia el lanzador entre la actualización y el rollback);
+- no reconocer la forma 2.12;
+- cualquier dueño cuenta como propio;
+- revisar solo el plist del daemon;
+- sin el mensaje de plist ilegible.
+
+**Suites:** Mac 115/115 y Windows 25/25. ZIP Mac `0ead048e…8653`; Windows no cambia.
+
+No se probó nada en vivo. Las huellas de Danny no cambiaron (daemon 5048).
+
+**Soporte:** con el HOME real solo se puede instalar o actualizar con este código, y aun así quedaría sin MCP ni skill propias. Hasta `--instance`, conviene seguir usando el HOME aparte del ensayo.

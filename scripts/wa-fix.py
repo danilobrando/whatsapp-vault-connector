@@ -129,14 +129,19 @@ def _label_refusal() -> str | None:
     if DAEMON_LABEL_VERIFIED:
         return None
     where = ""
+    unreadable = False
     if LAUNCHD_PLIST.is_file():
         try:
             import plistlib
             wd = plistlib.loads(LAUNCHD_PLIST.read_bytes()).get("WorkingDirectory")
             where = f" It belongs to another install ({wd})." if wd else ""
+            unreadable = not wd
         except Exception:
-            pass
-    if where:
+            unreadable = True
+    if unreadable:
+        advice = (f" {LAUNCHD_PLIST} cannot be read: move or delete it, then re-run this "
+                  "install's install.sh with its own labels.")
+    elif where:
         advice = (" Do NOT re-run install.sh without labels: it would take over that install. "
                   "Use this install's own labels: WHATSAPP_DAEMON_LABEL=com.whatsapp-connector.<name>.daemon "
                   "WHATSAPP_WATCHDOG_LABEL=com.whatsapp-connector.<name>.watchdog bash install.sh")

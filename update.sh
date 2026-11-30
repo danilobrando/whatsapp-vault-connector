@@ -83,10 +83,45 @@ plist_is_ours_or_free() {
 # The watchdog label defaults separately. With only WHATSAPP_DAEMON_LABEL set,
 # the updater would unload, rewrite and reload ANOTHER install's watchdog.
 if ! plist_is_ours_or_free "$WATCHDOG_PLIST" "$SCRIPTS_DIR"; then
+  if [ -z "$(plist_owner_dir "$WATCHDOG_PLIST")" ]; then
+    echo "update: $WATCHDOG_PLIST cannot be read (no watchdog path). Move or delete it, then run the update again." >&2
+    exit 1
+  fi
   echo "update: '$LABEL_W' belongs to another install ($(plist_owner_dir "$WATCHDOG_PLIST")), not $SCRIPTS_DIR." >&2
   echo "update: refusing to touch another install. Set WHATSAPP_WATCHDOG_LABEL to this install's watchdog label." >&2
   exit 1
 fi
+# ~/.claude/whatsapp-mcp.sh and ~/.claude/skills/whatsapp-recovery/SKILL.md
+# have one fixed name per Mac. A second install (support account) writing them
+# would point the first install's MCP tools and recovery skill at the second
+# account. Until per-instance names exist, a file that names another existing
+# install folder is left alone.
+global_owner_dir() {
+  python3 -c '
+import re, sys
+try:
+    t = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+except OSError:
+    sys.exit(0)
+for pat in (r"^SCRIPTS_DIR=\"([^\"$]+)\"", r"^cd \"([^\"$]+)\" && exec node", r"python3 \"([^\"]+)/wa-fix\.py\""):
+    m = re.search(pat, t, re.M)
+    if m:
+        print(m.group(1)); break
+' "$1" 2>/dev/null || true
+}
+# Exit 1 only if FILE names an existing folder other than DIR.
+global_is_foreign() {
+  local f="$1" dir="$2" owner
+  [ -f "$f" ] || return 1
+  owner="$(global_owner_dir "$f")"
+  [ -n "$owner" ] && [ -e "$owner" ] || return 1
+  if [ -e "$dir" ] && [ "$owner" -ef "$dir" ]; then return 1; fi
+  return 0
+}
+MCP_LAUNCHER="$HOME/.claude/whatsapp-mcp.sh"
+RECOVERY_SKILL="$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
+LAUNCHER_FOREIGN=false; global_is_foreign "$MCP_LAUNCHER" "$SCRIPTS_DIR" && LAUNCHER_FOREIGN=true
+SKILL_FOREIGN=false; global_is_foreign "$RECOVERY_SKILL" "$SCRIPTS_DIR" && SKILL_FOREIGN=true
 
 # A mkdir lock is shared by updates, rollback and credential restoration.
 # exec preserves the PID; only that owner may reuse the lock on re-exec.
@@ -639,7 +674,7 @@ SUFFIX="$(python3 -c "import plistlib,sys; d=plistlib.load(open(sys.argv[1],'rb'
 
 if [ -f "$SCRIPTS_DIR/.mcp-enabled" ]; then
   MCP_ENABLED="$(cat "$SCRIPTS_DIR/.mcp-enabled")"
-elif [ -f "$HOME/.claude/whatsapp-mcp.sh" ]; then
+elif [ -f "$HOME/.claude/whatsapp-mcp.sh" ] && [ "$LAUNCHER_FOREIGN" = false ]; then
   # Preserve the MCP choice from installs made before the preference marker.
   MCP_ENABLED=true
 else
@@ -890,9 +925,12 @@ PATHS=(
   "$SCRIPTS_DIR/mcp/package.json" "$SCRIPTS_DIR/mcp/package-lock.json"
   "$SCRIPTS_DIR/templates" "$SCRIPTS_DIR/README.md" "$SCRIPTS_DIR/update.sh"
   "$SCRIPTS_DIR/.connector-source" "$SCRIPTS_DIR/.mcp-enabled" "$SCRIPTS_DIR/.gitignore"
-  "$DAEMON_PLIST" "$WATCHDOG_PLIST" "$HOME/.claude/whatsapp-mcp.sh"
-  "$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
+  "$DAEMON_PLIST" "$WATCHDOG_PLIST"
 )
+# Another install's shared launcher or skill is neither snapshotted nor
+# restored by this install's rollback.
+[ "$LAUNCHER_FOREIGN" = true ] || PATHS+=("$HOME/.claude/whatsapp-mcp.sh")
+[ "$SKILL_FOREIGN" = true ] || PATHS+=("$HOME/.claude/skills/whatsapp-recovery/SKILL.md")
 for i in "${!PATHS[@]}"; do
   if [ -e "${PATHS[$i]}" ]; then
     cp -Rp "${PATHS[$i]}" "$TXN_DIR/backup/$i"
@@ -1033,7 +1071,9 @@ substitute "$SCRIPTS_DIR/templates/whatsapp-watchdog.plist.template" "$TXN_DIR/w
 atomic_copy "$TXN_DIR/daemon.plist" "$DAEMON_PLIST"
 atomic_copy "$TXN_DIR/watchdog.plist" "$WATCHDOG_PLIST"
 
-if [ "$MCP_ENABLED" = true ]; then
+if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_FOREIGN" = true ]; then
+  echo "update: ~/.claude/whatsapp-mcp.sh belongs to the install at $(global_owner_dir "$MCP_LAUNCHER"); not replacing it." >&2
+elif [ "$MCP_ENABLED" = true ]; then
   mkdir -p "$HOME/.claude"
   substitute "$SCRIPTS_DIR/templates/whatsapp-mcp.sh.template" "$TXN_DIR/whatsapp-mcp.sh"
   chmod +x "$TXN_DIR/whatsapp-mcp.sh"
@@ -1054,7 +1094,9 @@ for key, entries in (data.get('plugins') or {}).items():
 PYEOF
 )"
 fi
-if [ -z "$PLUGIN_SKILL" ] || [ -n "${WA_FORCE_SKILL:-}" ]; then
+if [ "$SKILL_FOREIGN" = true ]; then
+  echo "update: ~/.claude/skills/whatsapp-recovery belongs to the install at $(global_owner_dir "$RECOVERY_SKILL"); not replacing it." >&2
+elif [ -z "$PLUGIN_SKILL" ] || [ -n "${WA_FORCE_SKILL:-}" ]; then
   mkdir -p "$HOME/.claude/skills/whatsapp-recovery"
   substitute "$SCRIPTS_DIR/templates/SKILL.md.template" "$TXN_DIR/recovery-skill.md"
   atomic_copy "$TXN_DIR/recovery-skill.md" "$HOME/.claude/skills/whatsapp-recovery/SKILL.md"

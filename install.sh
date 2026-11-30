@@ -141,12 +141,50 @@ plist_is_ours_or_free() {
 # launchd jobs.
 for _plist in "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_DAEMON}.plist" "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_WATCHDOG}.plist"; do
   if ! plist_is_ours_or_free "$_plist" "$SCRIPTS_DIR"; then
-    err "$(basename "$_plist" .plist) belongs to another install ($(plist_owner_dir "$_plist")), not $SCRIPTS_DIR."
-    err "Nothing was changed. To install a second account, give it its own labels:"
+    _owner="$(plist_owner_dir "$_plist")"
+    if [ -z "$_owner" ]; then
+      err "$_plist cannot be read (no WorkingDirectory or watchdog path). No job, script or credential was changed."
+      err "Move or delete that file, then run install.sh again."
+      exit 1
+    fi
+    err "$(basename "$_plist" .plist) belongs to another install ($_owner), not $SCRIPTS_DIR."
+    err "No job, script or credential was changed. To install a second account, give it its own labels:"
     err "  WHATSAPP_DAEMON_LABEL=com.whatsapp-connector.<name>.daemon WHATSAPP_WATCHDOG_LABEL=com.whatsapp-connector.<name>.watchdog bash install.sh"
     exit 1
   fi
 done
+
+# ~/.claude/whatsapp-mcp.sh and ~/.claude/skills/whatsapp-recovery/SKILL.md
+# have one fixed name per Mac. A second install (support account) writing them
+# would point the first install's MCP tools and recovery skill at the second
+# account. Until per-instance names exist, a file that names another existing
+# install folder is left alone.
+global_owner_dir() {
+  python3 -c '
+import re, sys
+try:
+    t = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+except OSError:
+    sys.exit(0)
+for pat in (r"^SCRIPTS_DIR=\"([^\"$]+)\"", r"^cd \"([^\"$]+)\" && exec node", r"python3 \"([^\"]+)/wa-fix\.py\""):
+    m = re.search(pat, t, re.M)
+    if m:
+        print(m.group(1)); break
+' "$1" 2>/dev/null || true
+}
+# Exit 1 only if FILE names an existing folder other than DIR.
+global_is_foreign() {
+  local f="$1" dir="$2" owner
+  [ -f "$f" ] || return 1
+  owner="$(global_owner_dir "$f")"
+  [ -n "$owner" ] && [ -e "$owner" ] || return 1
+  if [ -e "$dir" ] && [ "$owner" -ef "$dir" ]; then return 1; fi
+  return 0
+}
+MCP_LAUNCHER="$HOME/.claude/whatsapp-mcp.sh"
+RECOVERY_SKILL="$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
+LAUNCHER_FOREIGN=false; global_is_foreign "$MCP_LAUNCHER" "$SCRIPTS_DIR" && LAUNCHER_FOREIGN=true
+SKILL_FOREIGN=false; global_is_foreign "$RECOVERY_SKILL" "$SCRIPTS_DIR" && SKILL_FOREIGN=true
 
 echo
 if [ "${WA_MCP+x}" = x ]; then
@@ -367,9 +405,14 @@ ok "Plists installed in ~/Library/LaunchAgents/"
 bold "Step 7/12: Configuring optional MCP support"
 if [ "$MCP_ENABLED" = true ]; then
   mkdir -p "$HOME/.claude"
-  substitute "$PKG_DIR/templates/whatsapp-mcp.sh.template" "$HOME/.claude/whatsapp-mcp.sh"
-  chmod +x "$HOME/.claude/whatsapp-mcp.sh"
-  ok "MCP launcher at ~/.claude/whatsapp-mcp.sh"
+  if [ "$LAUNCHER_FOREIGN" = true ]; then
+    warn "~/.claude/whatsapp-mcp.sh belongs to the install at $(global_owner_dir "$MCP_LAUNCHER"); not replacing it."
+    warn "  This install's MCP tools are not registered (one MCP name per Mac for now)."
+  else
+    substitute "$PKG_DIR/templates/whatsapp-mcp.sh.template" "$HOME/.claude/whatsapp-mcp.sh"
+    chmod +x "$HOME/.claude/whatsapp-mcp.sh"
+    ok "MCP launcher at ~/.claude/whatsapp-mcp.sh"
+  fi
 else
   ok "MCP disabled; use the installed send commands when explicitly needed."
 fi
@@ -420,11 +463,13 @@ if [ -n "$PLUGIN_SKILL" ] && [ -z "${WA_FORCE_SKILL:-}" ]; then
   say "  standalone copy in ~/.claude/skills/ as well."
   # A stale hand-installed skill from a pre-plugin install would keep competing
   # with the plugin's, so retire it rather than leaving it to rot.
-  if [ -f "$HOME/.claude/skills/whatsapp-recovery/SKILL.md" ]; then
+  if [ -f "$HOME/.claude/skills/whatsapp-recovery/SKILL.md" ] && [ "$SKILL_FOREIGN" = false ]; then
     mv "$HOME/.claude/skills/whatsapp-recovery/SKILL.md" \
        "$HOME/.claude/skills/whatsapp-recovery/SKILL.md.superseded-by-plugin" 2>/dev/null \
       && warn "Retired the older standalone skill (kept as SKILL.md.superseded-by-plugin)."
   fi
+elif [ "$SKILL_FOREIGN" = true ]; then
+  warn "~/.claude/skills/whatsapp-recovery belongs to the install at $(global_owner_dir "$RECOVERY_SKILL"); not replacing it."
 else
   mkdir -p "$HOME/.claude/skills/whatsapp-recovery"
   substitute "$PKG_DIR/templates/SKILL.md.template" "$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
@@ -434,7 +479,11 @@ fi
 # ── Register MCP in .mcp.json ────────────────────────────────────────────────
 
 bold "Step 9/12: Registering optional WhatsApp MCP server"
-if [ "$MCP_ENABLED" = true ]; then
+if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_FOREIGN" = true ]; then
+  # The 'whatsapp' entry would run the other install's launcher: tools in this
+  # vault would read and send from the other account.
+  warn "Skipped MCP registration: the shared launcher belongs to another install."
+elif [ "$MCP_ENABLED" = true ]; then
 MCP_JSON_VAULT="$VAULT_ROOT/.mcp.json"
 MCP_JSON_GLOBAL="$HOME/.mcp.json"
 TARGET_MCP_JSON=""

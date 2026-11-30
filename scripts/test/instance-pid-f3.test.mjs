@@ -511,3 +511,127 @@ test('R9 P3-5: without its own plist the watchdog neither kills its stale daemon
     cleanup(fx, [sp, pp])
   }
 })
+
+// ── R10 P1-1: shared files under ~/.claude belong to one install ─────────────
+// One temporary HOME, two installs: the personal one owns the MCP launcher,
+// the recovery skill and the 'whatsapp' MCP entry; the support install (the
+// fixture, with its own labels) is installed or updated next to it.
+const LAUNCHER_FORMS = {
+  '3.x': (dir) => `#!/bin/bash\nexport WA_SENDER_NAME="Personal"\nSCRIPTS_DIR="${dir}"\nMCP_DIR="$SCRIPTS_DIR/mcp"\ncd "$SCRIPTS_DIR" && exec node mcp/mcp-server.mjs\n`,
+  '2.12': (dir) => `#!/bin/bash\nexport WA_SENDER_NAME="Personal"\ncd "${dir}" && exec node mcp-server.mjs\n`,
+}
+
+function personalShared(f, form) {
+  const personal = path.join(f.home, 'personal vault ⚙️', 'connectors', 'whatsapp')
+  fs.mkdirSync(personal, { recursive: true })
+  const files = {
+    launcher: path.join(f.home, '.claude', 'whatsapp-mcp.sh'),
+    skill: path.join(f.home, '.claude', 'skills', 'whatsapp-recovery', 'SKILL.md'),
+    mcpJson: path.join(f.home, '.mcp.json'),
+  }
+  fs.mkdirSync(path.dirname(files.skill), { recursive: true })
+  fs.writeFileSync(files.launcher, LAUNCHER_FORMS[form](personal), { mode: 0o755 })
+  fs.writeFileSync(files.skill, `---\nname: whatsapp-recovery\n---\nRun \`python3 "${personal}/wa-fix.py" doctor --json\`.\n`)
+  fs.writeFileSync(files.mcpJson, `${JSON.stringify({ mcpServers: { other: { command: 'keep-me' }, whatsapp: { command: 'bash', args: [files.launcher] } } }, null, 2)}\n`)
+  return files
+}
+const sharedBytes = (files) => Object.fromEntries(Object.entries(files).map(([k, f]) => [k, fs.readFileSync(f, 'utf8')]))
+
+for (const form of Object.keys(LAUNCHER_FORMS)) {
+  test(`R10 P1-1: updating a second install never replaces the first one's MCP launcher or skill (${form} launcher)`, async () => {
+    const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+    const f = createUpdateFixture({ mcp: 'true' })
+    try {
+      const files = personalShared(f, form)
+      const before = sharedBytes(files)
+      const r = runUpdate(f, ['--source', f.source])
+      assert.equal(r.status, 0, r.stdout + r.stderr)
+      assert.match(r.stderr, /whatsapp-mcp\.sh belongs to the install at .*personal vault/)
+      assert.match(r.stderr, /whatsapp-recovery belongs to the install at .*personal vault/)
+      assert.deepEqual(sharedBytes(files), before)
+      // Meanwhile the personal install updates its launcher; the support
+      // install's rollback must not bring back the old one.
+      fs.appendFileSync(files.launcher, '# personal install updated later\n')
+      const later = sharedBytes(files)
+      const rb = runUpdate(f, ['--rollback'])
+      assert.equal(rb.status, 0, rb.stdout + rb.stderr)
+      assert.deepEqual(sharedBytes(files), later)
+    } finally {
+      cleanupFixture(f)
+    }
+  })
+}
+
+test('R10 P1-1: installing a second install never replaces the first one\'s launcher, skill or MCP entry', async () => {
+  const { createUpdateFixture, cleanupFixture, assertIsolatedDoubles } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const files = personalShared(f, '3.x')
+    const before = sharedBytes(files)
+    f.env.WA_MCP = 'true'
+    f.env.REAL_NODE = process.execPath
+    fs.writeFileSync(path.join(f.stubBin, 'node'), '#!/bin/sh\nif [ "${1:-}" = sync.mjs ]; then printf "sync double\\n" >> "$STUB_LOG"; exit 0; fi\nexec "$REAL_NODE" "$@"\n', { mode: 0o755 })
+    assertIsolatedDoubles(f)
+    const r = spawnSync('/bin/bash', [path.join(SCRIPTS, '..', 'install.sh')], {
+      env: f.env, encoding: 'utf8', timeout: 60000,
+      input: [path.join(f.home, 'vault'), '', '', '', '', '', '', 'Y', '', '', ''].join('\n'),
+    })
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    const out = r.stdout + r.stderr
+    assert.match(out, /whatsapp-mcp\.sh belongs to the install at .*personal vault/)
+    assert.match(out, /Skipped MCP registration/)
+    assert.match(out, /whatsapp-recovery belongs to the install at .*personal vault/)
+    assert.deepEqual(sharedBytes(files), before)
+    assert.ok(!fs.existsSync(path.join(f.home, 'vault', '.mcp.json')))
+    // The install itself went through: its own plist and scripts are in place.
+    assert.ok(fs.existsSync(path.join(f.scriptsDir, 'wa-fix.py')))
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R10 P1-1: the install that owns the shared files still refreshes them', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    fs.writeFileSync(launcher, LAUNCHER_FORMS['2.12'](f.scriptsDir))
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(fs.readFileSync(launcher, 'utf8'), new RegExp(`SCRIPTS_DIR="${f.scriptsDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`))
+    assert.ok(fs.existsSync(path.join(f.home, '.claude', 'skills', 'whatsapp-recovery', 'SKILL.md')))
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R10 P3-4: install.sh refuses when only the watchdog plist is foreign, and names an unreadable plist', async () => {
+  const { createUpdateFixture, cleanupFixture, assertIsolatedDoubles } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const other = path.join(f.home, 'personal', 'connectors', 'whatsapp')
+    fs.mkdirSync(other, { recursive: true })
+    const files = foreignPlists(f.home, other)
+    fs.rmSync(path.join(f.home, 'Library', 'LaunchAgents', `${DEFAULT_LABEL}.plist`))
+    f.env.WA_MCP = 'false'
+    const e = { ...f.env }
+    delete e.WHATSAPP_DAEMON_LABEL
+    delete e.WHATSAPP_WATCHDOG_LABEL
+    assertIsolatedDoubles(f)
+    const run = () => spawnSync('/bin/bash', [path.join(SCRIPTS, '..', 'install.sh')], {
+      env: e, encoding: 'utf8', timeout: 30000,
+      input: [path.join(f.home, 'vault'), '', '', '', '', '', '', 'Y', '', '', ''].join('\n'),
+    })
+    const watchdogOnly = run()
+    assert.equal(watchdogOnly.status, 1, watchdogOnly.stdout + watchdogOnly.stderr)
+    assert.match(watchdogOnly.stderr, /com\.whatsapp-connector\.watchdog belongs to another install/)
+    const wdPlist = Object.keys(files).find((p) => p.endsWith('watchdog.plist'))
+    fs.writeFileSync(wdPlist, 'not a plist\n')
+    const unreadable = run()
+    assert.equal(unreadable.status, 1, unreadable.stdout + unreadable.stderr)
+    assert.match(unreadable.stderr, /cannot be read/)
+    assert.doesNotMatch(fs.readFileSync(f.log, 'utf8').replace(/^npm --version\n/gm, ''), /launchctl|npm|tmutil/)
+  } finally {
+    cleanupFixture(f)
+  }
+})
