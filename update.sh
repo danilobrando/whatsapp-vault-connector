@@ -334,7 +334,7 @@ print(f'git -C {clone} checkout v2.12.1')
 print(f'git -C {clone} archive v2.12.1 scripts | tar -x --strip-components=1 -C {scripts}')
 print(f'cd {scripts} && npm ci --omit=dev  # package-lock.json from v2.12.1')
 if sys.argv[3]:
-    print(f'mv {scripts}/baileys_auth {scripts}/baileys_auth_backup_before_manual_$(date +%Y%m%d%H%M%S)-$$')
+    print(f'mv {scripts}/baileys_auth {scripts}/baileys_auth_before_manual_$(date +%Y%m%d%H%M%S)-$$')
     print(f'cp -Rp {backup} {scripts}/baileys_auth')
 print(f'launchctl load {daemon}')
 print(f'launchctl load {watchdog}')

@@ -32,7 +32,9 @@ export const initAuthCreds = () => ({ registered: false });
 export const BufferJSON = { replacer: (_k, v) => v, reviver: (_k, v) => v };
 export const proto = { Message: { AppStateSyncKeyData: { fromObject: x => x } } };
 export function makeWASocket(options) {
-  fs.writeFileSync(process.env.WA_TEST_CAPTURE, JSON.stringify({ registered: options.auth.creds.registered, backupsBeforeSocket: fs.readdirSync(process.cwd()).filter(n => n.startsWith('baileys_auth_backup_')) }));
+  const backupsBeforeSocket = fs.readdirSync(process.cwd()).filter(n => n.startsWith('baileys_auth_backup_'));
+  const versionFile = process.cwd() + '/baileys_auth/.baileys-version';
+  fs.writeFileSync(process.env.WA_TEST_CAPTURE, JSON.stringify({ registered: options.auth.creds.registered, backupsBeforeSocket, versionBeforeSocket: fs.existsSync(versionFile) ? fs.readFileSync(versionFile, 'utf8') : null }));
   if (!process.env.WA_TEST_SYNC) setTimeout(() => process.kill(process.pid, 'SIGTERM'), 60);
   return { user: { id: 'synthetic@s.whatsapp.net' }, end() {}, ev: {
     on(name, handler) {
@@ -129,6 +131,30 @@ test('R5-4: sync preserves existing 2.12 credentials before socket and metadata;
     const saved = backups(f, 'desconocida')[0]
     assert.deepEqual(snapshotFiles(path.join(f.scriptsDir, saved)), before)
     assert.deepEqual(JSON.parse(fs.readFileSync(f.env.WA_TEST_CAPTURE)).backupsBeforeSocket, [saved])
+  } finally { cleanupFixture(f) }
+})
+
+test('R6-1: an existing QR session with registered=false is backed up before sync opens the socket', () => {
+  const f = setup()
+  try {
+    fs.rmSync(f.auth, { recursive: true, force: true })
+    fs.cpSync(path.join(ROOT, 'scripts/test/fixtures/qr-session'), f.auth, { recursive: true })
+    const original = snapshotFiles(f.auth)
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.auth, 'creds.json'), 'utf8')).registered, false)
+
+    f.env.WA_TEST_SYNC = '1'
+    ok(run(f, 'sync.mjs'))
+
+    const capture = JSON.parse(fs.readFileSync(f.env.WA_TEST_CAPTURE, 'utf8'))
+    const saved = backups(f, 'desconocida')
+    const metadata = path.join(f.auth, '.baileys-version')
+    assert.equal(capture.registered, false)
+    assert.equal(saved.length, 1)
+    assert.deepEqual(capture.backupsBeforeSocket, saved)
+    assert.equal(capture.versionBeforeSocket, '6.7.24\n')
+    assert.deepEqual(snapshotFiles(path.join(f.scriptsDir, saved[0])), original)
+    assert.equal(fs.existsSync(metadata), capture.backupsBeforeSocket.length > 0,
+      '.baileys-version must not exist for this existing session unless its backup exists')
   } finally { cleanupFixture(f) }
 })
 

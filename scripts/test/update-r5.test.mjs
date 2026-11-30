@@ -126,6 +126,8 @@ test('M-3: legacy clone without snapshot prints exact manual commands and execut
     assert.ok(result.stdout.includes(`git -C ${f.source} archive v2.12.1 scripts | tar -x --strip-components=1 -C ${f.scriptsDir}`))
     assert.ok(result.stdout.includes(`cd ${f.scriptsDir} && npm ci --omit=dev`))
     assert.ok(result.stdout.includes(`mv ${f.scriptsDir}/baileys_auth`))
+    assert.ok(result.stdout.includes(`mv ${f.scriptsDir}/baileys_auth ${f.scriptsDir}/baileys_auth_before_manual_$(date +%Y%m%d%H%M%S)-$$`))
+    assert.ok(!result.stdout.includes('baileys_auth_backup_before_manual_'))
     assert.ok(result.stdout.includes(`cp -Rp ${saved}`))
     assert.match(result.stdout, /no automatic rollback[\s\S]*scan a new QR/)
     assert.equal(fs.readFileSync(f.log, 'utf8'), '')

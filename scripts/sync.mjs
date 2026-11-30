@@ -350,8 +350,8 @@ async function connect() {
     : 'Previous session found — fetching new messages only...')
   console.log(`Output: ${OUTPUT_DIR}\n`)
 
+  const sessionBornHere = !fs.existsSync(path.join(AUTH_DIR, 'creds.json'))
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
-  const sessionBornHere = state.creds.registered === false
   if (!sessionBornHere) backupAuthVersion({ authDir: AUTH_DIR, version: LOADED_BAILEYS_VERSION })
   const { version }          = await fetchLatestBaileysVersion()
 
