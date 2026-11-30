@@ -633,6 +633,15 @@ process.stdout.write(String(compare(parse(process.argv[2]), parse(process.argv[3
 NODE
 }
 
+# Baileys 6.17.x (2.11/2.12) predates the May 2026 fix (GHSA-qvv5-jq5g-4cgg);
+# 6.7.22+ carries it. Semver calls that a downgrade, but it is the supported
+# migration: allowed without a flag, always after the private session backup.
+planned_baileys_migration() {
+  [[ "$1" =~ ^6\.17\.[0-9]+$ ]] || return 1
+  [[ "$2" =~ ^6\.7\.([0-9]+)$ ]] || return 1
+  [ "${BASH_REMATCH[1]}" -ge 22 ]
+}
+
 TARGET_BAILEYS="$(node -e "const l=require(process.argv[1]); process.stdout.write(l.packages['node_modules/@whiskeysockets/baileys']?.version||'')" "$LOCK")"
 INSTALLED_BAILEYS=""
 if [ -f "$SCRIPTS_DIR/node_modules/@whiskeysockets/baileys/package.json" ]; then
@@ -641,7 +650,9 @@ fi
 if [ -n "$TARGET_BAILEYS" ] && [ -n "$INSTALLED_BAILEYS" ]; then
   VERSION_ORDER="$(compare_semver "$INSTALLED_BAILEYS" "$TARGET_BAILEYS")"
   if [ "$VERSION_ORDER" = 1 ]; then
-    if [ "$ALLOW_BAILEYS_DOWNGRADE" != true ]; then
+    if planned_baileys_migration "$INSTALLED_BAILEYS" "$TARGET_BAILEYS"; then
+      echo "update: Baileys $INSTALLED_BAILEYS -> $TARGET_BAILEYS is the supported migration (6.17.x predates the May 2026 security fix); backing up the session first."
+    elif [ "$ALLOW_BAILEYS_DOWNGRADE" != true ]; then
       echo "update: installed Baileys $INSTALLED_BAILEYS is newer than package Baileys $TARGET_BAILEYS. To continue, review the session risk and rerun with --allow-baileys-downgrade." >&2
       exit 3
     fi

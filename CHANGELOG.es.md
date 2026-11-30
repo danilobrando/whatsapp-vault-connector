@@ -7,7 +7,7 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 ### Añadido
 - Una sola línea para macOS y Windows, ZIP reproducible para Mac y ZIP de solo lectura para Windows, y resolución compartida de las formas de exportación de Baileys 6.7/6.17.
 - Instalación opcional de MCP y actualizaciones desde una fuente registrada que conservan el estado de autenticación.
-- Actualizaciones transaccionales con rollback, guarda explícita para bajar Baileys, compatibilidad con actualizadores viejos de clon y paquete MCP separado.
+- Actualizaciones transaccionales con rollback, guarda para bajar Baileys que deja pasar la migración prevista 6.17.x → 6.7.22+ después de respaldar la sesión, compatibilidad con actualizadores viejos de clon y paquete MCP separado.
 
 ### Cambiado
 - Baileys queda fijado en 6.7.24 para ambos paquetes. Las credenciales creadas con 6.17.x requieren un ensayo manual antes de recomendar la actualización.

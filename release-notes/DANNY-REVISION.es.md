@@ -143,3 +143,37 @@ Commit local intentado con `git add … && git commit -m "fix: recover interrupt
 R6-1 detecta sesiones existentes por la presencia de `creds.json` antes de `useMultiFileAuthState`. El fixture QR sintético con `registered:false` confirma que sync hace el respaldo antes del socket y no deja `.baileys-version` sin ese respaldo. El predicado anterior (`state.creds.registered === false`) deja roja esta prueba. R6-6 cambia el nombre manual a `baileys_auth_before_manual_*`, y la prueba de la guía verifica que no use el prefijo restaurable `baileys_auth_backup_before_manual_*`.
 
 Validación: Node 22.22.2; `OUT=/private/tmp/out-310 node --test scripts/test/*.test.mjs` (95/95) y `OUT=/private/tmp/out-310 node --test scripts/win/test/*.test.mjs` (25/25), concurrencia por defecto. ZIP Mac reconstruido en temporal: 25 entradas, SHA-256 `bcb858ad85ec88d63ea4a3310132225a91e5b75bf658e05447d26d0748ac8a1c`; Windows mantiene SHA-256 `14d2c33e814c133b664ce99bbfdec79bd0c7d7ba0beec38de368329606a19606`. Se eliminaron artefactos y temporales de `/private/tmp/out-310` al terminar.
+
+## Ensayo real y ronda 7 (F2), 30-nov
+
+**Ensayo con la cuenta Business de Soporte, en la Mac.**
+- Montaje:
+  - HOME aparte y etiquetas `com.whatsapp-connector.soporte.*`;
+  - vault `~/soporte-system3`;
+  - sin tocar el conector personal: las huellas de su lanzador, skill, `.mcp.json`, `settings.json` y plists quedaron iguales en cada paso, y su daemon siguió vivo.
+- Resultados:
+  - Se instaló la 2.12.1 con Baileys 6.17.16 y se emparejó con QR.
+  - Actualización en su lugar con el `update.sh` del ZIP 3.1.0: exit 0 en 55 s, Baileys 6.7.24, la misma cuenta, `connected=true`, **sin QR**, respaldo 0700.
+  - `--rollback`: exit 0 en 36 s, volvió a 6.17.16, conectado.
+  - Vuelta a 3.1.0: exit 0 en 50 s, conectado.
+- La decisión N-1 queda en **(b)**: todos pasan a 6.7.24.
+
+**F2.** El ensayo mostró que la guarda semver frenaba a todo usuario 2.12, porque numéricamente 6.17.16 > 6.7.24. Ahora `update.sh` e `install.sh` tratan 6.17.x → 6.7.22 o superior como la migración prevista:
+- siguen sin bandera, siempre después del respaldo privado;
+- cualquier otro descenso (por ejemplo 6.8.0 → 6.7.24, o 6.17.x → 6.7.21) se sigue deteniendo sin `--allow-baileys-downgrade`.
+
+Pruebas nuevas:
+- `F2: Baileys 6.17.x -> 6.7.24 is the supported migration…`: sin bandera; respaldo byte a byte con permisos 0700.
+- `F2: reinstall over a 2.12 session…`: `install.sh`, con el respaldo antes de `npm ci`.
+- El caso bloqueado ahora usa 6.8.0.
+- Mutante (la regla siempre falsa): las 2 pruebas F2 quedan en rojo.
+
+**Hallazgos del ensayo que no entran en esta ronda:**
+
+| | Hallazgo | Destino |
+|---|---|---|
+| F1 | La 2.12.1 publicada no empareja instalada desde cero: `makeWASocket is not a function` en `sync.mjs` con 6.17.16. | La 3.1.0 lo corrige. |
+| F3 | El watchdog y `wa-fix` buscan el daemon por nombre de proceso. Con dos instancias en la misma Mac, uno puede terminar el daemon de la otra. | Ficha `--instance`. |
+| F4 | El primer arranque del daemon 3.1.0 crea además `baileys_auth_backup_desconocida_*`, y `--rollback` sugiere ese en lugar del respaldo del actualizador. | 3.1.1 |
+| F5 | Después del rollback, `.baileys-version` queda en la versión nueva y se sugiere `npm ci` en `mcp/`, aunque no había árbol previo. | 3.1.1 |
+| F6 | `sync.mjs` 2.12.1 deja llaves con permisos abiertos. | La 3.1.0 no lo hereda; verificar en la 3.1.1. |

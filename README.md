@@ -203,6 +203,10 @@ detects the version change, copies `baileys_auth/` byte for byte to a private
 records the loaded version in `baileys_auth/.baileys-version`. The new updater's
 semver guard applies when that updater is run directly, such as from a Mac ZIP
 or with `--source`; it cannot guard the first clone update performed by 2.x.
+The guard treats Baileys 6.17.x → 6.7.22 or later as the supported migration
+(6.17.x predates the May 2026 security fix): it continues without a flag, after
+the private session backup. Any other move to an older Baileys still stops
+unless you pass `--allow-baileys-downgrade`.
 The backup protects the old credential bytes, but it cannot guarantee that
 6.7.24 can reuse a 6.17.x session without a QR. Test that transition with a
 test account before recommending it to others. `wa-fix repair` preserves these

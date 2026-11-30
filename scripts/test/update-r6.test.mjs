@@ -208,8 +208,8 @@ test('P3-g: TERM during rollback Python is ignored and both jobs are reloaded', 
   } finally { cleanupFixture(f) }
 })
 
-test('R5-4: reinstall over 2.12 refuses downgrade, then backs up before npm when explicitly allowed', () => {
-  const f = createUpdateFixture({ installedBaileysVersion: '6.17.16', installedConnectorVersion: '2.12.1' })
+for (const [label, installed, flagNeeded] of [['F2: reinstall over a 2.12 session (6.17.16) takes the supported migration without a flag', '6.17.16', false], ['R5-4: reinstall over a non-planned newer Baileys refuses, then backs up before npm when explicitly allowed', '6.8.0', true]]) test(label, () => {
+  const f = createUpdateFixture({ installedBaileysVersion: installed, installedConnectorVersion: '2.12.1' })
   try {
     assertIsolatedDoubles(f)
     const before = snapshotFiles(f.auth)
@@ -217,18 +217,24 @@ test('R5-4: reinstall over 2.12 refuses downgrade, then backs up before npm when
     f.env.REAL_NODE = process.execPath
     stub(f, 'node', 'if [ "${1:-}" = sync.mjs ]; then printf "sync double\\n" >> "$STUB_LOG"; exit 0; fi\nexec "$REAL_NODE" "$@"')
     const npm = path.join(f.stubBin, 'npm')
-    fs.writeFileSync(npm, fs.readFileSync(npm, 'utf8').replace('if [ "${STUB_NPM_FAIL:-0}"', 'if [ "${1:-}" = ci ]; then test -f "$PWD"/baileys_auth_backup_6.17.16_*/creds.json || exit 9; fi\nif [ "${STUB_NPM_FAIL:-0}"'))
+    fs.writeFileSync(npm, fs.readFileSync(npm, 'utf8').replace('if [ "${STUB_NPM_FAIL:-0}"', 'if [ "${1:-}" = ci ]; then test -f "$PWD"/baileys_auth_backup_'+installed+'_*/creds.json || exit 9; fi\nif [ "${STUB_NPM_FAIL:-0}"'))
     const run = args => spawnSync('/bin/bash', [path.join(ROOT, 'install.sh'), ...args], {
       env: f.env, encoding: 'utf8', timeout: 20000,
       input: [path.join(f.home, 'vault'), '', '', '', '', '', '', 'Y', '', '', ''].join('\n'),
     })
-    const refused = run([])
-    assert.equal(refused.status, 3, output(refused))
-    assert.match(output(refused), /use update.sh|Use update.sh/)
-    assert.doesNotMatch(fs.readFileSync(f.log, 'utf8'), /npm ci|launchctl unload/)
-    assert.deepEqual(snapshotFiles(f.auth), before)
-    ok(run(['--allow-baileys-downgrade']))
-    const names = fs.readdirSync(f.scriptsDir).filter(n => n.startsWith('baileys_auth_backup_6.17.16_'))
+    if (flagNeeded) {
+      const refused = run([])
+      assert.equal(refused.status, 3, output(refused))
+      assert.match(output(refused), /use update.sh|Use update.sh/)
+      assert.doesNotMatch(fs.readFileSync(f.log, 'utf8'), /npm ci|launchctl unload/)
+      assert.deepEqual(snapshotFiles(f.auth), before)
+      ok(run(['--allow-baileys-downgrade']))
+    } else {
+      const planned = run([])
+      ok(planned)
+      assert.match(output(planned), /supported migration/)
+    }
+    const names = fs.readdirSync(f.scriptsDir).filter(n => n.startsWith(`baileys_auth_backup_${installed}_`))
     assert.equal(names.length, 1)
     const saved = path.join(f.scriptsDir, names[0])
     assert.deepEqual(snapshotFiles(saved), before)

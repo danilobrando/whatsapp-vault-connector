@@ -158,10 +158,28 @@ test('a cp failure after npm staging restores modules and programs and reloads b
   }
 })
 
+test('F2: Baileys 6.17.x -> 6.7.24 is the supported migration: no flag, session backed up byte for byte first', () => {
+  const f = createUpdateFixture()
+  try {
+    fs.writeFileSync(path.join(f.scriptsDir, 'node_modules/@whiskeysockets/baileys/package.json'), '{"version":"6.17.16"}\n')
+    const beforeAuth = snapshotFiles(f.auth)
+    const result = runUpdate(f, ['--source', f.source])
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+    assert.match(`${result.stdout}\n${result.stderr}`, /6\.17\.16 -> 6\.7\.24 is the supported migration/)
+    assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /newer than package Baileys/)
+    const backup = fs.readdirSync(f.scriptsDir).find((name) => name.startsWith('baileys_auth_backup_6.17.16_'))
+    assert.ok(backup)
+    assert.equal(fs.statSync(path.join(f.scriptsDir, backup)).mode & 0o777, 0o700)
+    assert.deepEqual(snapshotFiles(path.join(f.scriptsDir, backup)), beforeAuth)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
 test('Baileys downgrade stops before touching the install unless explicitly allowed and backed up', () => {
   const blocked = createUpdateFixture()
   try {
-    fs.writeFileSync(path.join(blocked.scriptsDir, 'node_modules/@whiskeysockets/baileys/package.json'), '{"version":"6.17.16"}\n')
+    fs.writeFileSync(path.join(blocked.scriptsDir, 'node_modules/@whiskeysockets/baileys/package.json'), '{"version":"6.8.0"}\n')
     const before = snapshotFiles(blocked.scriptsDir)
     const result = runUpdate(blocked, ['--source', blocked.source])
     assert.equal(result.status, 3, `${result.stdout}\n${result.stderr}`)

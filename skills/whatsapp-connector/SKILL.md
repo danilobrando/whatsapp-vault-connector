@@ -135,7 +135,9 @@ daemon's version backups are kept by `wa-fix repair`.
 
 The new updater's semver guard applies when that updater is run directly from a
 Mac ZIP or with `--source`; it does not protect the first clone update performed
-by 2.x. The updater observes up to 45 seconds, finishing early after two consecutive fresh heartbeats with `connected=true` and the same PID. It fails on a dead PID
+by 2.x. Baileys 6.17.x → 6.7.22+ is the supported migration and needs no flag;
+the updater backs up the session first. Any other downgrade still needs
+`--allow-baileys-downgrade`, after asking the user in chat. The updater observes up to 45 seconds, finishing early after two consecutive fresh heartbeats with `connected=true` and the same PID. It fails on a dead PID
 or `LOGGED_OUT`, accepts `connected=false` without logout, and it
 keeps a successful update's old programs, plists, skill, and lockfiles under
 `.update-prev/`. Set `CLONE_DIR` to the installation’s registered checkout. To return to the latest successful snapshot, run:

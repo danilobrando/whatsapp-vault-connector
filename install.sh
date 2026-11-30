@@ -171,6 +171,15 @@ process.stdout.write(String(compare(parse(process.argv[2]), parse(process.argv[3
 NODE
 }
 
+# Baileys 6.17.x (2.11/2.12) predates the May 2026 fix (GHSA-qvv5-jq5g-4cgg);
+# 6.7.22+ carries it. Semver calls that a downgrade, but it is the supported
+# migration: allowed without a flag, always after the private session backup.
+planned_baileys_migration() {
+  [[ "$1" =~ ^6\.17\.[0-9]+$ ]] || return 1
+  [[ "$2" =~ ^6\.7\.([0-9]+)$ ]] || return 1
+  [ "${BASH_REMATCH[1]}" -ge 22 ]
+}
+
 INSTALLED_BAILEYS=""
 if [ -f "$SCRIPTS_DIR/baileys_auth/creds.json" ]; then
   warn "Existing WhatsApp session found. For updates, use update.sh (transactional recovery)."
@@ -182,7 +191,9 @@ if [ -f "$SCRIPTS_DIR/baileys_auth/creds.json" ]; then
   fi
   if [ -n "$INSTALLED_BAILEYS" ] && [ "$INSTALLED_BAILEYS" != desconocida ]; then
     VERSION_ORDER="$(compare_semver "$INSTALLED_BAILEYS" "$TARGET_BAILEYS")"
-    if [ "$VERSION_ORDER" = 1 ] && [ "$ALLOW_BAILEYS_DOWNGRADE" != true ]; then
+    if [ "$VERSION_ORDER" = 1 ] && planned_baileys_migration "$INSTALLED_BAILEYS" "$TARGET_BAILEYS"; then
+      ok "Baileys $INSTALLED_BAILEYS -> $TARGET_BAILEYS is the supported migration (6.17.x predates the May 2026 security fix); the session is backed up first."
+    elif [ "$VERSION_ORDER" = 1 ] && [ "$ALLOW_BAILEYS_DOWNGRADE" != true ]; then
       err "Installed Baileys $INSTALLED_BAILEYS is newer than package Baileys $TARGET_BAILEYS. Use update.sh; review the session risk before --allow-baileys-downgrade."
       exit 3
     fi

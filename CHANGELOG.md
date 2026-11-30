@@ -10,7 +10,7 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 ### Added
 - One release line for macOS and Windows, deterministic Mac and read-only Windows ZIPs, and a shared Baileys 6.7/6.17 export resolver.
 - Optional MCP installation and source-aware in-place updates that preserve authentication state.
-- Transactional upgrades with rollback, an explicit Baileys downgrade guard, compatibility with older clone updaters, and a separate MCP package.
+- Transactional upgrades with rollback, a Baileys downgrade guard that lets the supported 6.17.x → 6.7.22+ migration through after a session backup, compatibility with older clone updaters, and a separate MCP package.
 
 ### Changed
 - Pin Baileys to 6.7.24 across both packages. Existing credentials made with 6.17.x still need a manual test before recommending an update.
