@@ -31,7 +31,7 @@ test('both real ZIPs match the positive inventories, hashes, privacy and repeat-
   const mac = listZip(macBuf)
   const expectedMac = [
     'install.sh', 'update.sh', 'LICENSE', 'THIRD-PARTY-LICENSES.md', 'README.md',
-    'scripts/daemon.mjs', 'scripts/sync.mjs', 'scripts/lib/baileys-compat.mjs',
+    'scripts/daemon.mjs', 'scripts/sync.mjs', 'scripts/lib/baileys-compat.mjs', 'scripts/lib/auth-version-backup.mjs',
     'scripts/send.mjs', 'scripts/send-document.mjs',
     'scripts/mcp/mcp-server.mjs', 'scripts/mcp/package.json', 'scripts/mcp/package-lock.json',
     'scripts/download_wa_photo.mjs', 'scripts/atomic-auth-state.mjs',

@@ -131,11 +131,24 @@ else
 fi
 ```
 
+Run every `update.sh` command (including rollback/restoration) with a tool timeout of **600000 ms**, or in the background; wait for completion and read its final output and exit status.
+If it reports `stale lock moved`, let it recover the interrupted transaction, read the result, then run `wa-fix.py doctor --json`; preserve any recovery directory it reports.
+
 The first update from a registered 2.11/2.12 clone is run by that install's old updater. It pulls `main`, copies the new package manifests, and runs `npm install`, silently changing Baileys from 6.17.x to 6.7.24 without asking. When the new daemon starts, it detects the version mismatch, copies `baileys_auth/` byte for byte to `baileys_auth_backup_<previous-version-or-desconocida>_<date>/` with mode `0700`, then writes the loaded version to `baileys_auth/.baileys-version` before opening the socket. This keeps a copy of the old credentials but cannot guarantee that 6.7.24 can reuse the session without a QR; tell the user about that risk and recommend a test account before this transition. `wa-fix repair` does not prune version-transition backups.
 
 The new updater's semver guard applies when the new updater runs directly, such as from a Mac ZIP or with `--source`. It stops if installed Baileys is newer unless the user explicitly passes `--allow-baileys-downgrade`; it creates a private auth backup before continuing. From a ZIP, extract the new Mac package and run `bash "__SCRIPTS_DIR__/update.sh" --source "/path/to/extracted/package"`. A one-off `--source` does not replace an existing registered checkout, so pass each new ZIP extraction explicitly.
 
-Before committing an update, the updater observes the full 45-second health window (configurable with `WA_UPDATE_HEALTH_SECONDS`). It fails if the PID dies or reports `LOGGED_OUT`; `connected=false` without logout is accepted. It keeps the previous programs, plists, skill, and lockfiles in `.update-prev/`. `bash "__SCRIPTS_DIR__/update.sh" --rollback` restores the latest snapshot once, using only the dependency trees that snapshot moved and only when their Baileys versions match. It marks the snapshot consumed and checks the daemon for the same window. A missing prior dependency tree produces the exact `npm ci` command for the restored lockfile; health can fail until it is run.
+Before committing an update, the updater observes a health window of up to 45 seconds (configurable with `WA_UPDATE_HEALTH_SECONDS`), finishing early after two consecutive fresh heartbeats with `connected=true` and the same PID. It fails if the PID dies or reports `LOGGED_OUT`; `connected=false` without logout is accepted. It keeps the previous programs, plists, skill, and lockfiles in `.update-prev/`. The rollback command below restores the latest snapshot once, using only the dependency trees that snapshot moved and only when their Baileys versions match. It marks the snapshot consumed and checks the daemon for the same window. A missing prior dependency tree produces the exact `npm ci` command for the restored lockfile; health can fail until it is run.
+
+To roll back, use the installed updater if available, otherwise the clone:
+
+```bash
+if [ -f "__SCRIPTS_DIR__/update.sh" ]; then
+  bash "__SCRIPTS_DIR__/update.sh" --rollback
+else
+  bash "__CLONE_DIR__/update.sh" --rollback
+fi
+```
 
 The updater never prompts on `/dev/tty`. Without a restoration flag, it only reports the auth backup and exact command. Ask the user in chat before passing `--restore-auth <directory>` or `--restore-auth-latest`. Those flags can accompany `--rollback` or run separately with the new updater. They rename the current `baileys_auth/` before restoring the backup; do not delete the renamed directory.
 
@@ -153,7 +166,7 @@ The first legacy 2.11/2.12 clone update has no `.update-prev/` and no automatic 
 - Example summary: "Actualicé tu conector. Lo nuevo: ahora podés mandar mensajes a grupos por nombre, y hay un comando para listar tus grupos. Probalo cuando quieras."
 
 **The updater reports that the daemon did not produce a live heartbeat**
-- The updater rolled back the failed update and reloaded daemon and watchdog. If rollback reports a health failure, inspect its logs and any printed dependency recovery command. Run `python3 "__SCRIPTS_DIR__/wa-fix.py" doctor --json` to inspect the restored install. If the user needs the previous version after a successful update, run `bash "__SCRIPTS_DIR__/update.sh" --rollback`.
+- The updater rolled back the failed update and reloaded daemon and watchdog. If rollback reports a health failure, inspect its logs and any printed dependency recovery command. Run `python3 "__SCRIPTS_DIR__/wa-fix.py" doctor --json` to inspect the restored install. If the user needs the previous version after a successful update, use the rollback command above.
 
 ### If the source is unavailable
 

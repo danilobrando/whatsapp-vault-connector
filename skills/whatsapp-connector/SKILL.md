@@ -120,6 +120,9 @@ than implying a repair backfills them.
 
 ## Mac 3.1 update and rollback
 
+Run every `update.sh` command (including rollback/restoration) with a tool timeout of **600000 ms**, or in the background; wait for completion and read the final output and exit status.
+If it reports `stale lock moved`, let recovery finish, read the result and run `wa-fix.py doctor --json`; preserve any reported recovery directory.
+
 The first update from a registered 2.11/2.12 clone runs its old updater. After
 `git pull`, it installs the new lockfile with `npm install` and silently lowers
 Baileys from 6.17.x to 6.7.24. When the new daemon starts, it copies the old
@@ -132,13 +135,17 @@ daemon's version backups are kept by `wa-fix repair`.
 
 The new updater's semver guard applies when that updater is run directly from a
 Mac ZIP or with `--source`; it does not protect the first clone update performed
-by 2.x. The updater observes the full 45-second heartbeat window, fails on a dead PID
+by 2.x. The updater observes up to 45 seconds, finishing early after two consecutive fresh heartbeats with `connected=true` and the same PID. It fails on a dead PID
 or `LOGGED_OUT`, accepts `connected=false` without logout, and it
 keeps a successful update's old programs, plists, skill, and lockfiles under
-`.update-prev/`. To return to the latest successful snapshot, run:
+`.update-prev/`. Set `CLONE_DIR` to the installation’s registered checkout. To return to the latest successful snapshot, run:
 
 ```bash
-bash "$WA/update.sh" --rollback
+if [ -f "$WA/update.sh" ]; then
+  bash "$WA/update.sh" --rollback
+else
+  bash "$CLONE_DIR/update.sh" --rollback
+fi
 ```
 
 Rollback swaps only the dependency trees recorded as moved by that snapshot,

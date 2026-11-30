@@ -5,7 +5,7 @@
 # https://github.com/danilobrando/whatsapp-vault-connector
 
 # whatsapp-vault-connector installer for Obsidian / second-brain vaults.
-# Idempotent: safe to re-run.
+# Re-runs protect existing credentials; use update.sh for transactional updates.
 #
 # What it does:
 #  1. Asks for: vault root, sender name shown in vault, timezone.
@@ -28,6 +28,14 @@
 
 set -e
 set -u
+
+ALLOW_BAILEYS_DOWNGRADE=false
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --allow-baileys-downgrade) ALLOW_BAILEYS_DOWNGRADE=true; shift ;;
+    *) echo "usage: $0 [--allow-baileys-downgrade]" >&2; exit 2 ;;
+  esac
+done
 
 PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
 GREEN='\033[0;32m'
@@ -136,12 +144,68 @@ case "${confirm:-Y}" in
   *) say "Aborted."; exit 0 ;;
 esac
 
+compare_semver() {
+  node - "$1" "$2" <<'NODE'
+function parse(value) {
+  const match = String(value).match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/)
+  if (!match) throw new Error(`Invalid semantic version: ${value}`)
+  return { core: match.slice(1, 4).map(Number), pre: match[4] ? match[4].split('.') : null }
+}
+function compare(a, b) {
+  for (let i = 0; i < 3; i++) if (a.core[i] !== b.core[i]) return a.core[i] > b.core[i] ? 1 : -1
+  if (!a.pre && !b.pre) return 0
+  if (!a.pre) return 1
+  if (!b.pre) return -1
+  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
+    if (a.pre[i] === undefined) return -1
+    if (b.pre[i] === undefined) return 1
+    if (a.pre[i] === b.pre[i]) continue
+    const an = /^\d+$/.test(a.pre[i]), bn = /^\d+$/.test(b.pre[i])
+    if (an && bn) return Number(a.pre[i]) > Number(b.pre[i]) ? 1 : -1
+    if (an !== bn) return an ? -1 : 1
+    return a.pre[i] > b.pre[i] ? 1 : -1
+  }
+  return 0
+}
+process.stdout.write(String(compare(parse(process.argv[2]), parse(process.argv[3]))))
+NODE
+}
+
+INSTALLED_BAILEYS=""
+if [ -f "$SCRIPTS_DIR/baileys_auth/creds.json" ]; then
+  warn "Existing WhatsApp session found. For updates, use update.sh (transactional recovery)."
+  TARGET_BAILEYS="$(node -e "process.stdout.write(require(process.argv[1]).packages['node_modules/@whiskeysockets/baileys'].version)" "$PKG_DIR/scripts/package-lock.json")"
+  if [ -f "$SCRIPTS_DIR/node_modules/@whiskeysockets/baileys/package.json" ]; then
+    INSTALLED_BAILEYS="$(node -e "process.stdout.write(require(process.argv[1]).version||'')" "$SCRIPTS_DIR/node_modules/@whiskeysockets/baileys/package.json")"
+  elif [ -f "$SCRIPTS_DIR/baileys_auth/.baileys-version" ]; then
+    INSTALLED_BAILEYS="$(cat "$SCRIPTS_DIR/baileys_auth/.baileys-version")"
+  fi
+  if [ -n "$INSTALLED_BAILEYS" ] && [ "$INSTALLED_BAILEYS" != desconocida ]; then
+    VERSION_ORDER="$(compare_semver "$INSTALLED_BAILEYS" "$TARGET_BAILEYS")"
+    if [ "$VERSION_ORDER" = 1 ] && [ "$ALLOW_BAILEYS_DOWNGRADE" != true ]; then
+      err "Installed Baileys $INSTALLED_BAILEYS is newer than package Baileys $TARGET_BAILEYS. Use update.sh; review the session risk before --allow-baileys-downgrade."
+      exit 3
+    fi
+  fi
+fi
+
 # ── Stop any existing daemon ─────────────────────────────────────────────────
 
 bold "Step 3/12: Stopping any existing daemon (idempotent re-install)"
 launchctl unload "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_DAEMON}.plist" 2>/dev/null || true
 launchctl unload "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_WATCHDOG}.plist" 2>/dev/null || true
 ok "Previous launchd jobs unloaded (if any existed)."
+
+if [ -f "$SCRIPTS_DIR/baileys_auth/creds.json" ]; then
+  for entry in 'baileys_auth_backup_*/' 'baileys_auth_before_*/' '.baileys_auth.restore-*/'; do
+    if ! grep -Fqx "$entry" "$SCRIPTS_DIR/.gitignore" 2>/dev/null; then printf '%s\n' "$entry" >> "$SCRIPTS_DIR/.gitignore"; fi
+  done
+  node --input-type=module - "$PKG_DIR/scripts/lib/auth-version-backup.mjs" "$SCRIPTS_DIR/baileys_auth" "$TARGET_BAILEYS" "$INSTALLED_BAILEYS" <<'NODE'
+import { pathToFileURL } from 'node:url'
+const { ensureAuthVersionBackup } = await import(pathToFileURL(process.argv[2]).href)
+ensureAuthVersionBackup({ authDir: process.argv[3], version: process.argv[4], previousVersion: process.argv[5], writeVersion: false, forceBackup: true })
+NODE
+fi
 
 # ── Copy scripts ─────────────────────────────────────────────────────────────
 
@@ -152,7 +216,7 @@ for file in daemon.mjs sync.mjs send.mjs send-document.mjs download_wa_photo.mjs
   cp "$PKG_DIR/scripts/$file" "$SCRIPTS_DIR/$file"
 done
 mkdir -p "$SCRIPTS_DIR/lib" "$SCRIPTS_DIR/mcp"
-cp "$PKG_DIR/scripts/lib/baileys-compat.mjs" "$SCRIPTS_DIR/lib/baileys-compat.mjs"
+cp "$PKG_DIR/scripts/lib/baileys-compat.mjs" "$PKG_DIR/scripts/lib/auth-version-backup.mjs" "$SCRIPTS_DIR/lib/"
 cp "$PKG_DIR/scripts/mcp/mcp-server.mjs" "$SCRIPTS_DIR/mcp/mcp-server.mjs"
 cp "$PKG_DIR/scripts/mcp/package.json" "$PKG_DIR/scripts/mcp/package-lock.json" "$SCRIPTS_DIR/mcp/"
 mkdir -p "$SCRIPTS_DIR/templates"
@@ -179,6 +243,8 @@ cat > "$SCRIPTS_DIR/.gitignore" <<'IGNORE'
 # committing or syncing it is account takeover. Do not remove these lines.
 baileys_auth/
 baileys_auth_backup_*/
+baileys_auth_before_*/
+.baileys_auth.restore-*/
 baileys_auth_pre_repair_*/
 baileys_auth_sessions_backup_*/
 baileys_store.json

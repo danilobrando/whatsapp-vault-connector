@@ -1,5 +1,6 @@
 #!/bin/bash
 # wa-updater-protocol: 2
+# no quitar; los actualizadores 3.1 lo exigen.
 # Transactional updater for a registered checkout or an extracted Mac package.
 set -Eeuo pipefail
 trap '' PIPE
@@ -48,46 +49,186 @@ fi
 # A mkdir lock is shared by updates, rollback and credential restoration.
 # exec preserves the PID; only that owner may reuse the lock on re-exec.
 UPDATE_LOCK="$SCRIPTS_DIR/.update-lock"
+STALE_OWNER=""
 if [ "${WA_UPDATE_LOCK_PID:-}" = "$$" ] && [ "$(cat "$UPDATE_LOCK/owner-pid" 2>/dev/null || true)" = "$$" ]; then
   :
-elif mkdir "$UPDATE_LOCK" 2>/dev/null; then
-  printf '%s\n' "$$" > "$UPDATE_LOCK/owner-pid"
 else
-  echo "update: another update or rollback holds $UPDATE_LOCK" >&2
-  exit 1
+  STALE_OWNER="$(python3 - "$UPDATE_LOCK" "$$" <<'PYEOF'
+import os, pathlib, sys, time
+lock, pid = pathlib.Path(sys.argv[1]), int(sys.argv[2])
+while True:
+    try:
+        lock.mkdir()
+        (lock / 'owner-pid').write_text(f'{pid}\n')
+        (lock / 'started-at').write_text(f'{time.time()}\n')
+        break
+    except FileExistsError:
+        try:
+            identity = lock.stat()
+            try: owner = int((lock / 'owner-pid').read_text())
+            except (OSError, ValueError): owner = 0
+            try: started = float((lock / 'started-at').read_text())
+            except (OSError, ValueError): started = identity.st_mtime
+            alive = False
+            if owner > 0:
+                try: os.kill(owner, 0); alive = True
+                except ProcessLookupError: pass
+                except PermissionError: alive = True
+            # Give a newly-created lock time to publish its owner.
+            if (alive or (owner == 0 and time.time() - started < 5)) and time.time() - started <= 2 * 60 * 60:
+                print(f'update: another update or rollback holds {lock}', file=sys.stderr)
+                raise SystemExit(1)
+            if lock.stat().st_ino != identity.st_ino: continue
+            stale = lock.with_name(f'.update-lock.stale-{time.time_ns()}')
+            lock.rename(stale)
+            print(f'update: stale lock moved to {stale}; recovering interrupted transaction before continuing', file=sys.stderr)
+            print(owner)
+        except FileNotFoundError:
+            continue
+PYEOF
+)"
 fi
 export WA_UPDATE_LOCK_PID=$$
 release_update_lock() {
-  rm -f "$UPDATE_LOCK/owner-pid"
-  rmdir "$UPDATE_LOCK" 2>/dev/null || true
+  if [ "$(cat "$UPDATE_LOCK/owner-pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -f "$UPDATE_LOCK/owner-pid" "$UPDATE_LOCK/started-at"
+    rmdir "$UPDATE_LOCK" 2>/dev/null || true
+  fi
 }
 trap release_update_lock EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+# A killed updater cannot run EXIT. Recover its own durable transaction before
+# selecting any confirmed rollback snapshot or allowing another update.
+trap '' TERM INT HUP
+python3 - "$SCRIPTS_DIR" "$STALE_OWNER" "$DAEMON_PLIST" "$WATCHDOG_PLIST" <<'PYEOF'
+import json, os, pathlib, shutil, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+stale_owners = set(sys.argv[2].splitlines())
+plists = sys.argv[3:]
+def exists(p): return p.exists() or p.is_symlink()
+def remove(p):
+    if p.is_dir() and not p.is_symlink(): shutil.rmtree(p)
+    else: p.unlink(missing_ok=True)
+def copy(src, dst):
+    if src.is_dir() and not src.is_symlink(): shutil.copytree(src, dst, symlinks=True)
+    elif src.is_symlink(): dst.symlink_to(os.readlink(src))
+    else: shutil.copy2(src, dst)
+def job(action, plist):
+    return subprocess.run(['launchctl', action, plist], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+for txn in sorted(root.glob('.update-txn.*')):
+    if not txn.is_dir() or (txn / 'rollback-failed').exists(): continue
+    try: owner = (txn / 'owner-pid').read_text().strip()
+    except OSError: continue
+    if owner not in stale_owners:
+        try: os.kill(int(owner), 0); continue
+        except ProcessLookupError: pass
+        except (ValueError, PermissionError): continue
+    journal = txn / 'recovery.json'
+    if not journal.exists():
+        # Pre-journal staging has not touched live files. R5 pending transactions
+        # lack the journal: preserve them and stop instead of guessing at trees.
+        pending = list((root / '.update-prev').glob(f'.pending-*-{owner}'))
+        if pending and not (txn / 'journal-format').exists():
+            raise SystemExit(f'update: interrupted transaction lacks recovery journal; preserved at {txn}')
+        for item in pending: shutil.rmtree(item)
+        shutil.rmtree(txn)
+        continue
+    recovery = json.loads(journal.read_text())
+    pending, confirmed = pathlib.Path(recovery['pending']), pathlib.Path(recovery['confirmed'])
+    if confirmed.is_dir():
+        shutil.rmtree(txn)
+        continue
+    if not (txn / 'started').exists():
+        if pending.exists(): shutil.rmtree(pending)
+        shutil.rmtree(txn)
+        continue
+    print(f'update: recovering interrupted transaction {txn}', flush=True)
+    for plist in plists: job('unload', plist)
+    try:
+        def replace_from_saved(saved, target):
+            staged = target.with_name(f'.{target.name}.interrupted-dependency-{owner}')
+            if exists(staged): remove(staged)
+            copy(saved, staged)
+            if exists(target): remove(target)
+            staged.replace(target)
+        def identity(p):
+            if not exists(p): return None
+            stat = p.lstat()
+            return [stat.st_dev, stat.st_ino]
+        for dep in recovery['dependencies']:
+            if not dep['changed']: continue
+            live, prev = root / dep['name'], root / (dep['name'] + '.prev')
+            saved_live = txn / ('recovery-live-' + dep['name'].replace('/', '-'))
+            saved_prev = txn / ('recovery-prev-' + dep['name'].replace('/', '-'))
+            candidates = [live, prev, txn / dep['old_prev'], saved_live, saved_prev]
+            # Renames preserve identity. Locate both original trees even if the
+            # kill landed between mv and a shell flag, or during EXIT rollback.
+            for key, saved in (('live_identity', saved_live), ('prev_identity', saved_prev)):
+                if dep[key] is None: continue
+                original = next((p for p in candidates if identity(p) == dep[key]), None)
+                if original is None: raise RuntimeError(f'missing original dependency tree: {dep["name"]} {key}')
+                if original != saved: original.replace(saved)
+            for key, saved, target in (('live_identity', saved_live, live), ('prev_identity', saved_prev, prev)):
+                if dep[key] is not None:
+                    replace_from_saved(saved, target)
+                elif exists(target): remove(target)
+        for i, entry in enumerate(recovery['entries']):
+            target = pathlib.Path(entry['path'])
+            staged = target.with_name(f'.{target.name}.interrupted-restore-{owner}')
+            if exists(staged): remove(staged)
+            if entry['existed']:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                copy(txn / 'backup' / str(i), staged)
+            if exists(target): remove(target)
+            if entry['existed']: staged.replace(target)
+            # A kill during atomic_copy can leave a partial sibling temp.
+            temp = pathlib.Path(str(target) + f'.update-tmp.{owner}')
+            if exists(temp): remove(temp)
+    except Exception as err:
+        # Keep journal/backups retryable; do not start a different transaction.
+        raise SystemExit(f'update: interrupted recovery failed; preserved at {txn}: {err}')
+    finally:
+        loaded = [job('load', plist) for plist in plists]
+    if any(loaded): raise SystemExit(f'update: could not reload jobs; preserved at {txn}')
+    if pending.exists(): shutil.rmtree(pending)
+    shutil.rmtree(txn)
+    print('update: interrupted transaction rolled back; previous bytes and launchd jobs restored', flush=True)
+PYEOF
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 wait_for_daemon() {
-  local seconds="${WA_UPDATE_HEALTH_SECONDS:-45}" elapsed=0 seen_pid="" current_pid status
+  local seconds="${WA_UPDATE_HEALTH_SECONDS:-45}" elapsed=0 seen_pid="" sample status
+  local connected_count=0 last_token="" last_fresh="" current_pid connected token retries=0
   case "$seconds" in ''|*[!0-9]*) echo "update: WA_UPDATE_HEALTH_SECONDS must be a non-negative integer" >&2; return 2 ;; esac
-  while [ "$elapsed" -le "$seconds" ]; do
+  while :; do
     status=0
-    current_pid="$(python3 - "$SCRIPTS_DIR/.daemon_heartbeat" "${WA_UPDATE_HEARTBEAT_MAX_AGE_SECONDS:-25}" "$seen_pid" <<'PYEOF'
+    sample="$(python3 - "$SCRIPTS_DIR/.daemon_heartbeat" "${WA_UPDATE_HEARTBEAT_MAX_AGE_SECONDS:-25}" "$seen_pid" <<'PYEOF'
 import json, os, pathlib, sys, time
 p = pathlib.Path(sys.argv[1])
 if sys.argv[3]:
     try: os.kill(int(sys.argv[3]), 0)
     except OSError: raise SystemExit(2)
 try:
-    data = json.loads(p.read_text(encoding='utf-8'))
+    # fstat refers to the same inode as the bytes, including across rename.
+    with p.open(encoding='utf-8') as stream:
+        data = json.load(stream)
+        stamp = os.fstat(stream.fileno()).st_mtime_ns
     if str(data.get('state', '')).upper() in ('LOGGED_OUT', 'LOGGEDOUT'):
         raise SystemExit(2)
     pid = int(data['pid'])
     if pid <= 0: raise ValueError('invalid PID')
     os.kill(pid, 0)
     if sys.argv[3] and pid != int(sys.argv[3]): raise SystemExit(2)
-    age = time.time() - p.stat().st_mtime
+    age = time.time() - stamp / 1e9
     if not 0 <= age <= int(sys.argv[2]): raise SystemExit(1)
-    print(pid)
+    print(pid, 1 if data.get('connected') is True else 0, stamp)
+except json.JSONDecodeError:
+    raise SystemExit(3)
 except (OSError, ValueError, KeyError, TypeError):
     raise SystemExit(1)
 PYEOF
@@ -96,10 +237,39 @@ PYEOF
       echo "update: daemon died or reported logged out during the health window" >&2
       return 1
     fi
-    if [ "$status" = 0 ]; then seen_pid="$current_pid"; fi
+    if [ "$status" = 0 ]; then
+      read -r current_pid connected token <<< "$sample"
+      seen_pid="$current_pid"
+      last_fresh="$token"
+      if [ "$connected" = 1 ]; then
+        if [ "$token" != "$last_token" ]; then connected_count=$((connected_count + 1)); fi
+      else
+        connected_count=0
+      fi
+      last_token="$token"
+      if [ "$connected_count" -ge 2 ]; then return 0; fi
+    else
+      connected_count=0
+    fi
     if [ "$elapsed" -ge "$seconds" ]; then
-      if [ -n "$seen_pid" ] && [ "$status" = 0 ]; then return 0; fi
-      break
+      # Retry a torn/invalid final JSON up to three times, then use the last
+      # fresh heartbeat only while its PID is still alive and its age <= 25s.
+      if [ "$status" = 3 ] && [ "$retries" -lt 3 ]; then
+        retries=$((retries + 1))
+      else
+        if python3 - "$seen_pid" "$last_fresh" "${WA_UPDATE_HEARTBEAT_MAX_AGE_SECONDS:-25}" <<'PYEOF'
+import os, sys, time
+try:
+    pid = int(sys.argv[1])
+    if pid <= 0: raise ValueError('invalid PID')
+    os.kill(pid, 0)
+    age = time.time() - int(sys.argv[2]) / 1e9
+    raise SystemExit(0 if 0 <= age <= int(sys.argv[3]) else 1)
+except (ValueError, OSError): raise SystemExit(1)
+PYEOF
+        then return 0; fi
+        break
+      fi
     fi
     sleep 1
     elapsed=$((elapsed + 1))
@@ -152,7 +322,7 @@ PYEOF
   if [ -z "$PREV_DIR" ]; then
     LEGACY_SOURCE="$(cat "$SCRIPTS_DIR/.connector-source" 2>/dev/null || true)"
     if [ ! -d "$LEGACY_SOURCE/.git" ] && [ -d "$PKG_DIR/.git" ]; then LEGACY_SOURCE="$PKG_DIR"; fi
-    if [ -d "$LEGACY_SOURCE/.git" ] && [ ! -d "$PREV_ROOT" ]; then
+    if [ -d "$LEGACY_SOURCE/.git" ]; then
       python3 - "$LEGACY_SOURCE" "$SCRIPTS_DIR" "$AUTH_BACKUP" "$DAEMON_PLIST" "$WATCHDOG_PLIST" <<'PYEOF'
 import shlex, sys
 clone, scripts, backup, daemon, watchdog = map(shlex.quote, sys.argv[1:])
@@ -164,7 +334,7 @@ print(f'git -C {clone} checkout v2.12.1')
 print(f'git -C {clone} archive v2.12.1 scripts | tar -x --strip-components=1 -C {scripts}')
 print(f'cd {scripts} && npm ci --omit=dev  # package-lock.json from v2.12.1')
 if sys.argv[3]:
-    print(f'mv {scripts}/baileys_auth {scripts}/baileys_auth_before_manual_$(date +%Y%m%d%H%M%S)-$$')
+    print(f'mv {scripts}/baileys_auth {scripts}/baileys_auth_backup_before_manual_$(date +%Y%m%d%H%M%S)-$$')
     print(f'cp -Rp {backup} {scripts}/baileys_auth')
 print(f'launchctl load {daemon}')
 print(f'launchctl load {watchdog}')
@@ -181,8 +351,9 @@ PYEOF
   show_auth_backup
   launchctl unload "$DAEMON_PLIST" >/dev/null 2>&1 || true
   launchctl unload "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
+  trap '' TERM INT HUP
   if python3 - "$SCRIPTS_DIR" "$PREV_DIR" "$RESTORE_AUTH_BACKUP" <<'PYEOF'
-import json, os, pathlib, shutil, sys, time
+import json, os, pathlib, shutil, subprocess, sys, time
 scripts = pathlib.Path(sys.argv[1])
 snapshot = pathlib.Path(sys.argv[2]) if sys.argv[2] else None
 auth_backup = pathlib.Path(sys.argv[3]) if sys.argv[3] else None
@@ -234,6 +405,7 @@ changed = []
 deps = []
 swapped_deps = []
 staged_paths = []
+auth_new = None
 try:
     if snapshot and 'dependencies' not in manifest:
         raise RuntimeError('snapshot lacks dependency provenance; manual recovery required')
@@ -261,6 +433,11 @@ try:
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(staged, target)
     if auth_backup:
+        ignore = scripts / '.gitignore'
+        text = ignore.read_text() if ignore.exists() else ''
+        for entry in ('baileys_auth_before_*/', '.baileys_auth.restore-*/'):
+            if entry not in text.splitlines(): text = text.rstrip('\n') + '\n' + entry + '\n'
+        ignore.write_text(text)
         auth = scripts / 'baileys_auth'
         auth_new = scripts / f".baileys_auth.restore-{os.getpid()}"
         auth_old = scripts / f"baileys_auth_before_rollback_{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
@@ -270,12 +447,18 @@ try:
             for filename in files:
                 item = os.path.join(base, filename)
                 if not os.path.islink(item): os.chmod(item, 0o600)
-        if auth.exists(): os.replace(auth, auth_old)
+        if auth.exists():
+            os.replace(auth, auth_old)
+            try: subprocess.run(['tmutil', 'addexclusion', str(auth_old)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.TimeoutExpired): pass
         try: os.replace(auth_new, auth)
         except Exception:
             if auth_old.exists(): os.replace(auth_old, auth)
             raise
 except Exception as err:
+    if auth_new is not None:
+        try: remove_any(auth_new)
+        except Exception: pass
     for staged in staged_paths:
         try: remove_any(staged)
         except Exception: pass
@@ -313,7 +496,17 @@ PYEOF
     rm -f "$SCRIPTS_DIR/.daemon_heartbeat"
     launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
     launchctl load "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
-    wait_for_daemon || { echo "update: rollback restored files but daemon health failed; inspect logs before restarting" >&2; exit 1; }
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    if ! wait_for_daemon; then
+      if [ "$ROLLBACK_MODE" = true ]; then
+        echo "update: rollback restored files but daemon health failed; inspect logs before restarting" >&2
+      else
+        echo "update: credentials restored but daemon health failed; inspect logs before restarting" >&2
+      fi
+      exit 1
+    fi
     exit 0
   else
     launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
@@ -362,7 +555,8 @@ fi
 
 # A clone's installed updater is frozen at its install version. Once pull has
 # fetched a newer updater, hand the transaction to that copy exactly once.
-if ! grep -qx '# wa-updater-protocol: 2' "$SOURCE_DIR/update.sh" 2>/dev/null; then
+SOURCE_PROTOCOL="$(sed -n 's/^# wa-updater-protocol: \([0-9][0-9]*\)$/\1/p' "$SOURCE_DIR/update.sh" 2>/dev/null | head -n 1)"
+if ! [ "${SOURCE_PROTOCOL:-0}" -ge 2 ] 2>/dev/null; then
   echo "update: source is incomplete; update.sh lacks updater protocol 2" >&2; exit 1
 fi
 if [ "${WA_UPDATE_REEXEC:-0}" != 1 ] && [ "$(shasum -a 256 < "$SOURCE_DIR/update.sh")" != "$SELF_SHA" ]; then
@@ -378,7 +572,7 @@ fi
 # against the current checkout, not the stale updater's pre-pull view.
 for required in package.json package-lock.json daemon.mjs sync.mjs send.mjs send-document.mjs \
   download_wa_photo.mjs atomic-auth-state.mjs wa-fix.py wa-watchdog.sh run-daemon.sh \
-  lib/baileys-compat.mjs mcp/mcp-server.mjs mcp/package.json mcp/package-lock.json; do
+  lib/baileys-compat.mjs lib/auth-version-backup.mjs mcp/mcp-server.mjs mcp/package.json mcp/package-lock.json; do
   if [ ! -f "$SOURCE_SCRIPTS/$required" ]; then
     echo "update: source is incomplete; missing scripts/$required" >&2; exit 1
   fi
@@ -503,6 +697,7 @@ fi
 
 TXN_DIR="$(mktemp -d "$SCRIPTS_DIR/.update-txn.XXXXXX")"
 printf '%s\n' "$$" > "$TXN_DIR/owner-pid"
+printf '%s\n' 1 > "$TXN_DIR/journal-format"
 COMMITTED=false
 UPDATE_STARTED=false
 ROLLBACK_ERRORS=false
@@ -623,7 +818,7 @@ for file in daemon.mjs sync.mjs send.mjs send-document.mjs download_wa_photo.mjs
   cp "$SOURCE_SCRIPTS/$file" "$TXN_DIR/payload/$file"
 done
 mkdir -p "$TXN_DIR/payload/lib" "$TXN_DIR/payload/mcp" "$TXN_DIR/payload/templates"
-cp "$SOURCE_SCRIPTS/lib/baileys-compat.mjs" "$TXN_DIR/payload/lib/baileys-compat.mjs"
+cp "$SOURCE_SCRIPTS/lib/baileys-compat.mjs" "$SOURCE_SCRIPTS/lib/auth-version-backup.mjs" "$TXN_DIR/payload/lib/"
 cp "$SOURCE_SCRIPTS/mcp/mcp-server.mjs" "$TXN_DIR/payload/mcp/mcp-server.mjs"
 cp "$MAIN_STAGE/package.json" "$MAIN_STAGE/package-lock.json" "$TXN_DIR/payload/"
 cp "$MCP_STAGE/package.json" "$MCP_STAGE/package-lock.json" "$TXN_DIR/payload/mcp/"
@@ -637,7 +832,7 @@ PATHS=(
   "$SCRIPTS_DIR/send-document.mjs" "$SCRIPTS_DIR/download_wa_photo.mjs"
   "$SCRIPTS_DIR/atomic-auth-state.mjs" "$SCRIPTS_DIR/wa-fix.py"
   "$SCRIPTS_DIR/wa-watchdog.sh" "$SCRIPTS_DIR/run-daemon.sh"
-  "$SCRIPTS_DIR/lib/baileys-compat.mjs" "$SCRIPTS_DIR/mcp/mcp-server.mjs"
+  "$SCRIPTS_DIR/lib/baileys-compat.mjs" "$SCRIPTS_DIR/lib/auth-version-backup.mjs" "$SCRIPTS_DIR/mcp/mcp-server.mjs"
   "$SCRIPTS_DIR/package.json" "$SCRIPTS_DIR/package-lock.json"
   "$SCRIPTS_DIR/mcp/package.json" "$SCRIPTS_DIR/mcp/package-lock.json"
   "$SCRIPTS_DIR/templates" "$SCRIPTS_DIR/README.md" "$SCRIPTS_DIR/update.sh"
@@ -665,6 +860,23 @@ out, exists_file, *paths = sys.argv[1:]
 existed = set(pathlib.Path(exists_file).read_text(encoding='utf-8').splitlines())
 entries = [{'path': p, 'existed': str(i) in existed} for i, p in enumerate(paths)]
 pathlib.Path(out).write_text(json.dumps({'entries': entries}, indent=2) + '\n', encoding='utf-8')
+PYEOF
+
+
+python3 - "$TXN_DIR" "$PREV_PENDING" "$SCRIPTS_DIR/.update-prev/$PREV_ID" "$SCRIPTS_DIR" "$NEED_MAIN_NPM" "$NEED_MCP_NPM" <<'PYEOF'
+import json, pathlib, sys
+transaction, pending, confirmed, scripts = map(pathlib.Path, sys.argv[1:5])
+recovery = json.loads((pending / 'manifest.json').read_text())
+recovery.update(pending=str(pending), confirmed=str(confirmed), dependencies=[])
+def identity(p):
+    try: stat = p.lstat()
+    except FileNotFoundError: return None
+    return [stat.st_dev, stat.st_ino]
+for name, old_prev, changed in zip(('node_modules', 'mcp/node_modules'), ('old-node_modules.prev', 'old-mcp-node_modules.prev'), sys.argv[5:]):
+    recovery['dependencies'].append(dict(name=name, old_prev=old_prev, changed=changed == '1', live_identity=identity(scripts / name), prev_identity=identity(scripts / (name + '.prev'))))
+(transaction / 'recovery.tmp').write_text(json.dumps(recovery))
+(transaction / 'recovery.tmp').replace(transaction / 'recovery.json')
+(pending / 'txn-dir').write_text(str(transaction) + '\n')
 PYEOF
 
 atomic_copy() {
@@ -703,13 +915,14 @@ atomic_dir() {
 
 ensure_gitignore_entries() {
   local entry
-  for entry in 'node_modules.prev/' 'mcp/node_modules.prev/' '.update-txn.*/' '.update-prev/' '.update-lock/'; do
+  for entry in 'node_modules.prev/' 'mcp/node_modules.prev/' '.update-txn.*/' '.update-prev/' '.update-lock*/' 'baileys_auth_before_*/' '.baileys_auth.restore-*/'; do
     if ! grep -Fqx "$entry" "$SCRIPTS_DIR/.gitignore" 2>/dev/null; then
       printf '%s\n' "$entry" >> "$SCRIPTS_DIR/.gitignore"
     fi
   done
 }
 
+touch "$TXN_DIR/started"
 UPDATE_STARTED=true
 mkdir -p "$SCRIPTS_DIR/logs"
 launchctl unload "$DAEMON_PLIST" 2>/dev/null || true
@@ -722,6 +935,7 @@ for file in daemon.mjs sync.mjs send.mjs send-document.mjs download_wa_photo.mjs
 done
 mkdir -p "$SCRIPTS_DIR/lib" "$SCRIPTS_DIR/mcp"
 atomic_copy "$TXN_DIR/payload/lib/baileys-compat.mjs" "$SCRIPTS_DIR/lib/baileys-compat.mjs"
+atomic_copy "$TXN_DIR/payload/lib/auth-version-backup.mjs" "$SCRIPTS_DIR/lib/auth-version-backup.mjs"
 atomic_copy "$TXN_DIR/payload/mcp/mcp-server.mjs" "$SCRIPTS_DIR/mcp/mcp-server.mjs"
 for file in package.json package-lock.json; do atomic_copy "$TXN_DIR/payload/$file" "$SCRIPTS_DIR/$file"; done
 for file in package.json package-lock.json; do atomic_copy "$TXN_DIR/payload/mcp/$file" "$SCRIPTS_DIR/mcp/$file"; done

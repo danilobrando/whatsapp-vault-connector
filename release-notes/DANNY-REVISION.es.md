@@ -96,3 +96,44 @@ El primer intento de la suite Mac detectó un error del nuevo fixture temporal: 
 Artefactos R5 verificados: Mac 24 entradas, SHA-256 `582a4c18952b7d65df8461d5f982fde96e23df5f5c1f7c0180f4b7c1ca049d86`; Windows 2301 entradas / 114 paquetes, SHA-256 `14d2c33e814c133b664ce99bbfdec79bd0c7d7ba0beec38de368329606a19606`. Las notas bilingües usan estos hashes. Los cambios requieren reconstruir el ZIP Mac del directorio de entrega; Windows conserva los mismos bytes. Los artefactos de `/private/tmp/out-310` y los temporales de esta ronda se eliminan al terminar, según el encargo. No se ejecutaron instalaciones reales, launchctl real, push, tag ni release.
 
 Commit local intentado: `git add … && git commit -m "fix: harden transactional updates and recovery for R5"` terminó con exit 128 en `git add`: no se pudo crear `.git/index.lock` (`Operation not permitted`). El sandbox mantiene `.git` en solo lectura; el commit queda a cargo del orquestador. `../ENTREGA-S3-0963.md` tampoco se modificó porque el directorio padre queda fuera de las rutas autorizadas de escritura; la entrega completa de R5 queda en esta sección.
+
+## Ronda 6 — revisión de Opus R5
+
+Se aplicaron únicamente R5-1 a R5-4, R5-5b, R5-5c, R5-6, R5-7 y P3-c, P3-f, P3-g, con los cambios de empaquetado y documentación necesarios. Los pines de Baileys y los manifiestos/lockfiles de dependencias no cambian. La decisión N-1 (a)/(b) sigue siendo de Danny.
+
+| Hallazgo | Cambio | Prueba | Exit |
+|---|---|---|---:|
+| R5-1: lock vencido y corrida interrumpida | Lock con PID y hora; si el dueño murió o pasaron dos horas, lo mueve a `.update-lock.stale-<ts>` y avisa. Antes de otra operación recupera el TXN sin confirmar, repone programas y los árboles originales identificados antes de los renombrados, elimina el pendiente de esa corrida y recarga ambos jobs. La skill indica cómo interpretar el mensaje. | `update-r6.test.mjs`: PID muerto, dueño vivo con lock de más de dos horas, SIGKILL después de unload y después de intercambiar dependencias; siguiente invocación restaura bytes, plists, árboles live/prev y jobs. | 0 |
+| R5-2: duración de la salud y tope de la herramienta | Termina con dos latidos frescos distintos, consecutivos, conectados y del mismo PID. Un latido repetido no cuenta dos veces. Ambas skills indican 600000 ms o segundo plano y leer resultado/exit. | `update-r6.test.mjs`: ventana por defecto con daemon conectado falso termina en menos de diez segundos y cuenta tres sleeps (parada y dos latidos); una sola muestra conserva la observación. | 0 |
+| R5-3: privacidad de la restauración | Añade `baileys_auth_before_*/` y `.baileys_auth.restore-*/` antes de restaurar, también en instalador y mantenimiento del ignore. Excluye de Time Machine la sesión renombrada; elimina una copia parcial de auth. Guía manual con nombre ya ignorado; ignore del repo cubre snapshots, locks y credenciales renombradas. | `update-r6.test.mjs`: `git check-ignore` en repositorio temporal, bytes de la sesión anterior, doble tmutil y fallo parcial de copia sin residuos ni alteración de la sesión viva. | 0 |
+| R5-4: sesión existente en sync y reinstalación | Respaldo compartido en `lib/auth-version-backup.mjs`, con fallback local para actualizadores sin `lib/`. Sync protege la sesión existente antes del socket; solo una sesión nacida en esa corrida escribe metadatos sin respaldo. El instalador aplica la misma guarda semver, respalda con 0700 antes de npm y recomienda update.sh. El helper entra en el ZIP y en las rutas de copia. | `auth-version-r5.test.mjs`: aserción R5 corregida, respaldo byte a byte antes del socket, sin duplicado al arrancar daemon, fallback en ambos programas y sesión nueva sin copia. `update-r6.test.mjs`: fixture 2.12/6.17.16 rechaza reinstalación con exit 3; con indicador, exige respaldo antes de npm, bytes y modos 0700/0600. | 0 |
+| R5-5b y R5-5c: acceso a la guía | Rollback en skills elige updater instalado o del clon mediante if/else. La guía depende de la ausencia de instantáneas confirmadas, aunque exista el directorio vacío. | `update-r6.test.mjs`: primera actualización falla, deja `.update-prev/` vacío y luego rollback imprime la guía sin ejecutar comandos; revisión de ambas skills. | 0 |
+| R5-6: última muestra y escritura del latido | Tres reintentos ante JSON inválido; aceptación final solo con PID observado vivo y latido válido de los últimos 25 segundos. Daemon publica mediante temporal y rename, también al indicar LOGGED_OUT. | `update-r6.test.mjs`: última muestra inválida con tres reintentos, acepta latido reciente y rechaza el vencido. `auth-version-r5.test.mjs`: daemon real con tick acelerado conserva el archivo anterior durante la escritura y publica JSON completo por rename. | 0 |
+| R5-7: protocolo futuro | Acepta marcador numérico >= 2 y añade el comentario «no quitar». | `update-r6.test.mjs`: fuente protocolo 3 completa actualización; se conserva el rechazo de fuente 3.0.1 sin protocolo en la suite R5. | 0 |
+| P3-c: limpieza del socket heredado | Comprueba `lstat().isSocket()` antes de unlink. | `auth-version-r5.test.mjs`: archivo ordinario y enlace real sobreviven; doble dirigido de lstat verifica eliminación del socket. El sandbox rechazó bind de un socket Unix, por lo que el caso positivo usa ese doble, sin skip. | 0 |
+| P3-f: mensaje de restore-auth | El fallo de salud de restauración de credenciales informa esa operación. | `update-r6.test.mjs`: exige mensaje de credenciales restauradas y ausencia del mensaje de rollback de programas. | 0 |
+| P3-g: señales durante rollback | Ignora TERM, INT y HUP alrededor del Python de rollback hasta recargar los jobs. | `update-r6.test.mjs`: Python verifica SIG_IGN y envía TERM a sí mismo y al shell; restauración termina y ambos jobs se recargan. | 0 |
+
+Validación final con Node 22.22.2 y concurrencia por defecto, sin `--test-concurrency=1`:
+
+| Hallazgo / control | Cambio | Prueba | Exit |
+|---|---|---|---:|
+| Suite completa Mac | Artefactos R6 en `/private/tmp/out-310` | `OUT=/private/tmp/out-310 node --test scripts/test/*.test.mjs`: 94/94, sin skips. | 0 |
+| Suite completa Windows | Mismo OUT temporal | `OUT=/private/tmp/out-310 node --test scripts/win/test/*.test.mjs`: 25/25, sin skips. | 0 |
+| Sintaxis y alcance | Bash/Node válidos; pines y lockfiles intactos | `bash -n update.sh install.sh`, `node --check` en daemon, sync y helper, `git diff --check` y diff vacío de los manifiestos/lockfiles de ambos árboles. | 0 |
+
+Artefactos R6 verificados: Mac, 25 entradas, SHA-256 `6ea089bf27916eb8e43195f94d9ea9cd475018e093b9043a6199791da7cbe702`; Windows, 2301 entradas / 114 paquetes, SHA-256 `14d2c33e814c133b664ce99bbfdec79bd0c7d7ba0beec38de368329606a19606`. Los sidecars y reconstrucciones deterministas coinciden; las notas bilingües incluyen los hashes actuales. El ZIP Mac de entrega debe reconstruirse desde estos cambios. Los artefactos y logs temporales de esta ronda se eliminan al terminar, según el encargo.
+
+Todos los escenarios de instalación y recuperación usaron HOME temporal, credenciales sintéticas y dobles de launchctl/npm/tmutil; no se realizaron instalaciones reales, launchctl real, push, tag ni release.
+
+Pendientes explícitos para **3.1.1**, sin aplicar en esta ronda:
+
+- **R5-5a:** sustituir el destino fijo `v2.12.1` de la guía por el origen previo adecuado (incluido 3.0.x).
+- **R5-5d:** ejecutar la guía heredada completa contra el fixture real y verificar/restaurar también plists, skill y launcher MCP.
+- **P3-a:** ordenar instantáneas por fecha registrada en el manifiesto y definir retención de instantáneas consumidas o inalcanzables. Esta ronda solo recupera el pendiente de la transacción interrumpida exigido por R5-1.
+- **P3-b:** volver a asegurar los patrones de `.gitignore` después de un rollback a una instantánea antigua.
+- **P3-d:** publicar un estado específico cuando falla el respaldo de credenciales por falta de espacio.
+- **P3-e:** distinguir los distintos orígenes hoy agrupados como `desconocida`, conservando referencias a respaldos restaurados.
+- **P3-h:** reforzar las pruebas restantes de SIGPIPE, ejecución completa de M-3, movimiento explícito de U1 en M-2 A y los tiempos de M-7. Los casos de lock vencido y respaldo de sync se cubren aquí por ser requisitos explícitos de R5-1/R5-4.
+
+Commit local intentado con `git add … && git commit -m "fix: recover interrupted updates and protect auth for R6"`: exit 128 en `git add`, porque el sandbox rechazó crear `.git/index.lock` (`Operation not permitted`). No se creó commit; los cambios quedan en el árbol de trabajo para el orquestador. No se solicitó elevación ni se intentó sortear la restricción de `.git` en solo lectura.

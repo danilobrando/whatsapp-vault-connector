@@ -10,7 +10,7 @@ import { assertNoRuntimeState } from './lib/build-safety.mjs'
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPTS = path.join(ROOT, 'scripts')
 const SCRIPT_FILES = [
-  'daemon.mjs', 'sync.mjs', 'lib/baileys-compat.mjs', 'send.mjs', 'send-document.mjs',
+  'daemon.mjs', 'sync.mjs', 'lib/baileys-compat.mjs', 'lib/auth-version-backup.mjs', 'send.mjs', 'send-document.mjs',
   'mcp/mcp-server.mjs', 'mcp/package.json', 'mcp/package-lock.json',
   'download_wa_photo.mjs', 'atomic-auth-state.mjs', 'wa-fix.py',
   'wa-watchdog.sh', 'run-daemon.sh', 'package.json', 'package-lock.json',

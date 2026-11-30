@@ -81,7 +81,6 @@ const INBOX_SUFFIX = process.env.WA_INBOX_SUFFIX || ''
 process.umask(0o077)
 
 const AUTH_DIR = path.join(__dir, 'baileys_auth')
-const BAILEYS_VERSION_FILE = path.join(AUTH_DIR, '.baileys-version')
 const STORE_FILE = path.join(__dir, 'baileys_store.json')
 const STATE_FILE = path.join(__dir, '.daemon_state.json')
 const LOCK_FILE = path.join(__dir, '.daemon.lock')
@@ -128,54 +127,68 @@ function loadedBaileysVersion() {
 
 const LOADED_BAILEYS_VERSION = loadedBaileysVersion()
 
-function snapshotAuthDirectory(destination) {
-  fs.mkdirSync(destination, { recursive: false, mode: 0o700 })
-  try {
-    // Exclude before copying credentials; tmutil is optional on non-Mac hosts.
-    spawnSync('tmutil', ['addexclusion', destination], { stdio: 'ignore', timeout: 5000 })
-    for (const entry of fs.readdirSync(AUTH_DIR, { withFileTypes: true })) {
-      fs.cpSync(path.join(AUTH_DIR, entry.name), path.join(destination, entry.name), { recursive: true, errorOnExist: true })
-    }
-    const protectModes = (dir) => {
-      fs.chmodSync(dir, 0o700)
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const item = path.join(dir, entry.name)
-        if (entry.isDirectory()) protectModes(item)
-        else if (!entry.isSymbolicLink()) fs.chmodSync(item, 0o600)
+let backupAuthVersion
+try {
+  ;({ ensureAuthVersionBackup: backupAuthVersion } = await import('./lib/auth-version-backup.mjs'))
+} catch (err) {
+  // P0-1: legacy updaters copy this entry point without lib/. Keep the fallback.
+  if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err
+  function snapshotAuthDirectory(authDir, destination) {
+    fs.mkdirSync(destination, { recursive: false, mode: 0o700 })
+    try {
+      // Exclude before copying credentials; tmutil is optional on non-Mac hosts.
+      spawnSync('tmutil', ['addexclusion', destination], { stdio: 'ignore', timeout: 5000 })
+      for (const entry of fs.readdirSync(authDir, { withFileTypes: true })) {
+        fs.cpSync(path.join(authDir, entry.name), path.join(destination, entry.name), { recursive: true, errorOnExist: true })
       }
+      const protectModes = (dir) => {
+        fs.chmodSync(dir, 0o700)
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const item = path.join(dir, entry.name)
+          if (entry.isDirectory()) protectModes(item)
+          else if (!entry.isSymbolicLink()) fs.chmodSync(item, 0o600)
+        }
+      }
+      protectModes(destination)
+    } catch (err) {
+      fs.rmSync(destination, { recursive: true, force: true })
+      throw err
     }
-    protectModes(destination)
-  } catch (err) {
-    fs.rmSync(destination, { recursive: true, force: true })
-    throw err
   }
+
+  function backupAuthVersionFallback({ authDir, version, logger = console, previousVersion = '', writeVersion = true, forceBackup = false }) {
+    const root = path.dirname(authDir)
+    const versionFile = path.join(authDir, '.baileys-version')
+    const hasCreds = fs.existsSync(path.join(authDir, 'creds.json'))
+    const metadataExists = fs.existsSync(versionFile)
+    const previous = metadataExists ? fs.readFileSync(versionFile, 'utf8').trim() : previousVersion
+    const needsBackup = forceBackup || (metadataExists && previous !== version) || (!metadataExists && hasCreds)
+    if (needsBackup) {
+      const previousLabel = (previous || 'desconocida').replace(/[^0-9A-Za-z.+-]/g, '_')
+      const stamp = new Date().toISOString().replace(/\D/g, '')
+      const backup = path.join(root, `baileys_auth_backup_${previousLabel}_${stamp}`)
+      snapshotAuthDirectory(authDir, backup)
+      // Prune only after a complete copy; retain the latest for every origin.
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        const old = path.join(root, entry.name)
+        if (entry.isDirectory() && entry.name.startsWith(`baileys_auth_backup_${previousLabel}_`) && old !== backup) {
+          fs.rmSync(old, { recursive: true, force: true })
+        }
+      }
+      logger.warn({ backup, previousVersion: previousLabel, loadedVersion: version }, 'Backed up WhatsApp credentials before Baileys version change')
+    }
+    if (writeVersion && (!metadataExists || previous !== version)) {
+      const temp = `${versionFile}.tmp-${process.pid}`
+      fs.writeFileSync(temp, `${version}\n`, { mode: 0o600 })
+      fs.renameSync(temp, versionFile)
+      fs.chmodSync(versionFile, 0o600)
+    }
+  }
+  backupAuthVersion = backupAuthVersionFallback
 }
 
 function ensureAuthVersionBackup() {
-  const hasCreds = fs.existsSync(path.join(AUTH_DIR, 'creds.json'))
-  const metadataExists = fs.existsSync(BAILEYS_VERSION_FILE)
-  const previous = metadataExists ? fs.readFileSync(BAILEYS_VERSION_FILE, 'utf8').trim() : ''
-  const needsBackup = (metadataExists && previous !== LOADED_BAILEYS_VERSION) || (!metadataExists && hasCreds)
-  if (needsBackup) {
-    const previousLabel = (previous || 'desconocida').replace(/[^0-9A-Za-z.+-]/g, '_')
-    const stamp = new Date().toISOString().replace(/\D/g, '')
-    const backup = path.join(__dir, `baileys_auth_backup_${previousLabel}_${stamp}`)
-    snapshotAuthDirectory(backup)
-    // Prune only after a complete copy; retain the latest for every origin.
-    for (const entry of fs.readdirSync(__dir, { withFileTypes: true })) {
-      const old = path.join(__dir, entry.name)
-      if (entry.isDirectory() && entry.name.startsWith(`baileys_auth_backup_${previousLabel}_`) && old !== backup) {
-        fs.rmSync(old, { recursive: true, force: true })
-      }
-    }
-    logger.warn({ backup, previousVersion: previousLabel, loadedVersion: LOADED_BAILEYS_VERSION }, 'Backed up WhatsApp credentials before Baileys version change')
-  }
-  if (!metadataExists || previous !== LOADED_BAILEYS_VERSION) {
-    const temp = `${BAILEYS_VERSION_FILE}.tmp-${process.pid}`
-    fs.writeFileSync(temp, `${LOADED_BAILEYS_VERSION}\n`, { mode: 0o600 })
-    fs.renameSync(temp, BAILEYS_VERSION_FILE)
-    fs.chmodSync(BAILEYS_VERSION_FILE, 0o600)
-  }
+  backupAuthVersion({ authDir: AUTH_DIR, version: LOADED_BAILEYS_VERSION, logger })
 }
 
 // Tunables. Lower keepAlive than Baileys default (30s) reduces 408 timeouts
@@ -955,7 +968,7 @@ function startIPC() {
   try { fs.unlinkSync(SOCKET_PATH) } catch {}
   // Remove any socket left behind at the old world-reachable location so no
   // client keeps talking to a stale endpoint.
-  try { fs.unlinkSync(LEGACY_SOCKET_PATH) } catch {}
+  try { if (fs.lstatSync(LEGACY_SOCKET_PATH).isSocket()) fs.unlinkSync(LEGACY_SOCKET_PATH) } catch {}
 
   const server = net.createServer((conn) => {
     let buffer = ''
@@ -1396,7 +1409,9 @@ async function _connect() {
       const code = lastDisconnect?.error?.output?.statusCode
       if (code === DisconnectReason.loggedOut) {
         daemonState = 'LOGGED_OUT'
-        fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify({ pid: process.pid, connected: false, state: daemonState }))
+        const temp = `${HEARTBEAT_FILE}.logout-${process.pid}`
+        fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, connected: false, state: daemonState }), { mode: 0o600 })
+        fs.renameSync(temp, HEARTBEAT_FILE)
         logger.fatal('Logged out by WhatsApp. Re-authenticate with sync.mjs.')
         releaseLock()
         process.exit(2)
@@ -1446,10 +1461,14 @@ function startPeriodicTasks() {
   // a hung (vs dead) daemon by mtime staleness, since launchd's KeepAlive
   // doesn't catch processes that are alive-but-frozen. Async write so the
   // heartbeat itself doesn't stall the event loop during heavy processing.
+  let heartbeatWriting = false
   setInterval(() => {
+    if (heartbeatWriting) return
+    heartbeatWriting = true
     if (!signalSince) { signalSince = new Date().toISOString(); saveState() }
     pruneRings()
-    fs.writeFile(HEARTBEAT_FILE, JSON.stringify({
+    const heartbeatTemp = `${HEARTBEAT_FILE}.tmp-${process.pid}`
+    fs.writeFile(heartbeatTemp, JSON.stringify({
       ts: new Date().toISOString(),
       pid: process.pid,
       connected,
@@ -1459,7 +1478,13 @@ function startPeriodicTasks() {
       indexSize: jidToFile.size,
       reconnectsInWindow: recentReconnects.length,
       successfulSendsInWindow: recentSuccessfulSends.length,
-    }), () => { /* best-effort, errors ignored */ })
+    }), { mode: 0o600 }, (err) => {
+      if (err) { heartbeatWriting = false; fs.unlink(heartbeatTemp, () => {}); return }
+      fs.rename(heartbeatTemp, HEARTBEAT_FILE, (renameError) => {
+        heartbeatWriting = false
+        if (renameError) fs.unlink(heartbeatTemp, () => {})
+      })
+    })
   }, HEARTBEAT_INTERVAL_MS)
 
   // Audit rotation + retention, hourly.

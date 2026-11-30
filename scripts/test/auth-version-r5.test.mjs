@@ -22,7 +22,7 @@ function setup({ importOnlyExports = false } = {}) {
   }))
   fs.writeFileSync(path.join(baileys, 'index.mjs'), `
 import fs from 'node:fs';
-export const useMultiFileAuthState = async () => ({ state: { creds: {} }, saveCreds: async () => {} });
+export const useMultiFileAuthState = async (auth) => ({ state: { creds: fs.existsSync(auth + '/creds.json') ? JSON.parse(fs.readFileSync(auth + '/creds.json')) : { registered: false } }, saveCreds: async () => {} });
 export const fetchLatestBaileysVersion = async () => ({ version: [2, 3000, 1] });
 export const DisconnectReason = { loggedOut: 401 };
 export const isJidGroup = () => false;
@@ -32,7 +32,7 @@ export const initAuthCreds = () => ({ registered: false });
 export const BufferJSON = { replacer: (_k, v) => v, reviver: (_k, v) => v };
 export const proto = { Message: { AppStateSyncKeyData: { fromObject: x => x } } };
 export function makeWASocket(options) {
-  fs.writeFileSync(process.env.WA_TEST_CAPTURE, JSON.stringify({ registered: options.auth.creds.registered }));
+  fs.writeFileSync(process.env.WA_TEST_CAPTURE, JSON.stringify({ registered: options.auth.creds.registered, backupsBeforeSocket: fs.readdirSync(process.cwd()).filter(n => n.startsWith('baileys_auth_backup_')) }));
   if (!process.env.WA_TEST_SYNC) setTimeout(() => process.kill(process.pid, 'SIGTERM'), 60);
   return { user: { id: 'synthetic@s.whatsapp.net' }, end() {}, ev: {
     on(name, handler) {
@@ -66,7 +66,7 @@ test('M-6: real 2.12 auth without metadata is copied byte for byte, excluded and
     const legacySocket = f.env.WA_LEGACY_SOCKET_PATH
     fs.writeFileSync(legacySocket, 'test-only obsolete socket')
     ok(run(f))
-    assert.equal(fs.existsSync(legacySocket), false)
+    assert.equal(fs.readFileSync(legacySocket, 'utf8'), 'test-only obsolete socket')
     const first = backups(f, 'desconocida')
     assert.equal(first.length, 1)
     const saved = path.join(f.scriptsDir, first[0])
@@ -114,9 +114,10 @@ test('M-6: copy failure removes partial destination, keeps prior backup and does
   } finally { cleanupFixture(f) }
 })
 
-test('M-6: pairing writes loaded Baileys metadata so next daemon startup creates no unknown backup', () => {
+test('R5-4: sync preserves existing 2.12 credentials before socket and metadata; daemon reuses that backup', () => {
   const f = setup()
   try {
+    const before = snapshotFiles(f.auth)
     f.env.WA_TEST_SYNC = '1'
     ok(run(f, 'sync.mjs'))
     const metadata = path.join(f.auth, '.baileys-version')
@@ -124,7 +125,10 @@ test('M-6: pairing writes loaded Baileys metadata so next daemon startup creates
     assert.equal(fs.statSync(metadata).mode & 0o777, 0o600)
     delete f.env.WA_TEST_SYNC
     ok(run(f))
-    assert.deepEqual(backups(f, 'desconocida'), [])
+    assert.equal(backups(f, 'desconocida').length, 1)
+    const saved = backups(f, 'desconocida')[0]
+    assert.deepEqual(snapshotFiles(path.join(f.scriptsDir, saved)), before)
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.env.WA_TEST_CAPTURE)).backupsBeforeSocket, [saved])
   } finally { cleanupFixture(f) }
 })
 
@@ -137,5 +141,85 @@ test('M-9: real daemon loads a Baileys package with exports.import and no requir
     assert.equal(backups(f, 'desconocida').length, 1)
     ok(run(f))
     assert.equal(backups(f, 'desconocida').length, 1)
+  } finally { cleanupFixture(f) }
+})
+
+for (const name of ['sync.mjs', 'daemon.mjs']) {
+  test(`R5-4: ${name} backs up existing auth without lib/`, () => {
+    const f = setup()
+    try {
+      const before = snapshotFiles(f.auth)
+      fs.rmSync(path.join(f.scriptsDir, 'lib'), { recursive: true })
+      if (name === 'sync.mjs') f.env.WA_TEST_SYNC = '1'
+      ok(run(f, name))
+      const saved = backups(f, 'desconocida')
+      assert.equal(saved.length, 1)
+      assert.deepEqual(snapshotFiles(path.join(f.scriptsDir, saved[0])), before)
+      assert.deepEqual(JSON.parse(fs.readFileSync(f.env.WA_TEST_CAPTURE)).backupsBeforeSocket, saved)
+    } finally { cleanupFixture(f) }
+  })
+}
+
+test('R5-4: a session born in sync writes metadata without a backup', () => {
+  const f = setup()
+  try {
+    fs.rmSync(f.auth, { recursive: true })
+    f.env.WA_TEST_SYNC = '1'
+    ok(run(f, 'sync.mjs'))
+    assert.equal(fs.readFileSync(path.join(f.auth, '.baileys-version'), 'utf8'), '6.7.24\n')
+    assert.deepEqual(backups(f, 'desconocida'), [])
+    assert.equal(JSON.parse(fs.readFileSync(f.env.WA_TEST_CAPTURE)).registered, false)
+  } finally { cleanupFixture(f) }
+})
+
+test('P3-c: socket lstat double is removed, while ordinary files and symlinks survive', () => {
+  const f = setup()
+  try {
+    // This sandbox disallows binding Unix sockets. Exercise the real cleanup
+    // with a targeted lstat double; ordinary file coverage above is unmocked.
+    fs.writeFileSync(f.env.WA_LEGACY_SOCKET_PATH, 'socket fixture')
+    const preload = path.join(f.temp, 'socket-type.mjs')
+    fs.writeFileSync(preload, `import fs from 'node:fs';
+const original = fs.lstatSync;
+fs.lstatSync = (file, ...args) => file === process.env.WA_LEGACY_SOCKET_PATH ? { isSocket: () => true } : original(file, ...args);
+`)
+    ok(run(f, 'daemon.mjs', ['--import', preload]))
+    assert.equal(fs.existsSync(f.env.WA_LEGACY_SOCKET_PATH), false)
+    fs.symlinkSync(path.join(f.auth, 'creds.json'), f.env.WA_LEGACY_SOCKET_PATH)
+    ok(run(f))
+    assert.ok(fs.lstatSync(f.env.WA_LEGACY_SOCKET_PATH).isSymbolicLink())
+  } finally { cleanupFixture(f) }
+})
+
+test('R5-6: daemon publishes heartbeat JSON by asynchronous temporary write and rename', () => {
+  const f = setup()
+  try {
+    const heartbeat = path.join(f.scriptsDir, '.daemon_heartbeat')
+    fs.writeFileSync(heartbeat, '{"previous":true}')
+    f.env.HEARTBEAT_IO = path.join(f.temp, 'heartbeat-io.jsonl')
+    const preload = path.join(f.temp, 'heartbeat-tick.mjs')
+    fs.writeFileSync(preload, `import fs from 'node:fs';
+const write = fs.writeFile, rename = fs.rename, interval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => ms === 10000 ? setTimeout(fn, 0, ...args) : interval(fn, ms, ...args);
+fs.writeFile = (file, ...args) => {
+  if (String(file).includes('.daemon_heartbeat')) {
+    fs.appendFileSync(process.env.HEARTBEAT_IO, JSON.stringify({ action: 'write', file, previous: fs.readFileSync(process.env.STUB_HEARTBEAT_FILE, 'utf8') }) + '\\n');
+  }
+  return write(file, ...args);
+};
+fs.rename = (src, dst, cb) => {
+  if (String(src).includes('.daemon_heartbeat')) fs.appendFileSync(process.env.HEARTBEAT_IO, JSON.stringify({ action: 'rename', src, dst }) + '\\n');
+  return rename(src, dst, cb);
+};
+`)
+    ok(run(f, 'daemon.mjs', ['--import', preload]))
+    const calls = fs.readFileSync(f.env.HEARTBEAT_IO, 'utf8').trim().split('\n').map(JSON.parse)
+    assert.deepEqual(calls.map(c => c.action), ['write', 'rename'])
+    assert.match(calls[0].file, /\.daemon_heartbeat\.tmp-/)
+    assert.equal(calls[0].previous, '{"previous":true}')
+    assert.equal(calls[1].src, calls[0].file)
+    assert.equal(fs.realpathSync(calls[1].dst), fs.realpathSync(heartbeat))
+    assert.equal(typeof JSON.parse(fs.readFileSync(heartbeat)).pid, 'number')
+    assert.equal(fs.existsSync(calls[0].file), false)
   } finally { cleanupFixture(f) }
 })

@@ -8,7 +8,7 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const COPY_FILES = [
   'daemon.mjs', 'sync.mjs', 'send.mjs', 'send-document.mjs',
   'download_wa_photo.mjs', 'atomic-auth-state.mjs', 'wa-fix.py', 'wa-watchdog.sh',
-  'run-daemon.sh', 'package.json', 'package-lock.json', 'lib/baileys-compat.mjs',
+  'run-daemon.sh', 'package.json', 'package-lock.json', 'lib/baileys-compat.mjs', 'lib/auth-version-backup.mjs',
   'mcp/mcp-server.mjs', 'mcp/package.json', 'mcp/package-lock.json',
 ]
 

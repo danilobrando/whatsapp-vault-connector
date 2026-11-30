@@ -20,6 +20,10 @@ scripts/node_modules.prev/
 scripts/mcp/node_modules/
 scripts/mcp/node_modules.prev/
 scripts/.update-txn.*/
+scripts/.update-prev/
+scripts/.update-lock*/
+scripts/baileys_auth_before_*/
+scripts/.baileys_auth.restore-*/
 
 # Python
 __pycache__/

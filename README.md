@@ -168,8 +168,9 @@ bash "<vault>/connectors/whatsapp/update.sh"
 It uses the checkout registered at install, preserves your settings and MCP
 choice, and prepares `npm ci` from the lockfiles before replacing the running
 programs. A backup of the previous `node_modules` is kept as `node_modules.prev`.
-The updater observes the daemon for the full 45-second health window
-(`WA_UPDATE_HEALTH_SECONDS` can change it). A dead PID or logged-out state
+The updater observes the daemon for up to 45 seconds
+(`WA_UPDATE_HEALTH_SECONDS` can change it), finishing early after two consecutive
+fresh heartbeats with `connected=true` and the same PID. A dead PID or logged-out state
 fails the update; `connected=false` by itself is accepted while offline.
 It keeps previous programs, plists, skill, and lockfiles in `.update-prev/`;
 run `bash "<vault>/connectors/whatsapp/update.sh" --rollback` to restore the
