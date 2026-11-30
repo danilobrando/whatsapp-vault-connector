@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -48,7 +49,8 @@ test('both real ZIPs match the positive inventories, hashes, privacy and repeat-
   assert.doesNotMatch(macText, /(?:\+\d[\d .()-]{6,}\d|\b\d{10,15}\b|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b)/)
   verifySidecar(macPath)
 
-  const mutantPath = path.join(OUT, `mutant-${MAC}`)
+  const mutantDir = fs.mkdtempSync(path.join(os.tmpdir(), 's3-0963-sidecar-mutant-'))
+  const mutantPath = path.join(mutantDir, MAC)
   const mutantBytes = Buffer.from(macBuf)
   mutantBytes[Math.floor(mutantBytes.length / 2)] ^= 1
   fs.writeFileSync(mutantPath, mutantBytes)
@@ -56,8 +58,7 @@ test('both real ZIPs match the positive inventories, hashes, privacy and repeat-
   try {
     assert.throws(() => verifySidecar(mutantPath))
   } finally {
-    fs.rmSync(mutantPath, { force: true })
-    fs.rmSync(`${mutantPath}.sha256`, { force: true })
+    fs.rmSync(mutantDir, { recursive: true, force: true })
   }
 
   assert.ok(fs.existsSync(winPath), `missing ${winPath}`)

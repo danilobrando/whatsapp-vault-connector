@@ -131,7 +131,11 @@ else
 fi
 ```
 
-The installed updater uses the checkout recorded at installation. It refreshes that checkout from `main`, stages dependencies before changing the live install, then replaces programs and templates as one recoverable update. It preserves the authentication directory and other state. If it detects that installed Baileys is newer than the package (the expected transition for 2.11/2.12), it stops and asks you to review the session risk. Continue only after that review with `--allow-baileys-downgrade`; the updater first saves `baileys_auth/` to a private backup. From a ZIP, extract the new Mac package and run `bash "__SCRIPTS_DIR__/update.sh" --source "/path/to/extracted/package"`. A one-off `--source` does not replace an existing registered checkout, so pass each new ZIP extraction explicitly.
+The first update from a registered 2.11/2.12 clone is run by that install's old updater. It pulls `main`, copies the new package manifests, and runs `npm install`, silently changing Baileys from 6.17.x to 6.7.24 without asking. When the new daemon starts, it detects the version mismatch, copies `baileys_auth/` byte for byte to `baileys_auth_backup_<previous-version>_<date>/` with mode `0700`, then writes the loaded version to `baileys_auth/.baileys-version` before opening the socket. This keeps a copy of the old credentials but cannot guarantee that 6.7.24 can reuse the session without a QR; tell the user about that risk and recommend a test account before this transition. `wa-fix repair` does not prune version-transition backups.
+
+The new updater's semver guard applies when the new updater runs directly, such as from a Mac ZIP or with `--source`. It stops if installed Baileys is newer unless the user explicitly passes `--allow-baileys-downgrade`; it creates a private auth backup before continuing. From a ZIP, extract the new Mac package and run `bash "__SCRIPTS_DIR__/update.sh" --source "/path/to/extracted/package"`. A one-off `--source` does not replace an existing registered checkout, so pass each new ZIP extraction explicitly.
+
+Before committing an update, the updater waits up to 45 seconds for a live daemon heartbeat. It keeps the previous programs, plists, skill, and lockfiles in `.update-prev/`; `bash "__SCRIPTS_DIR__/update.sh" --rollback` restores the latest successful snapshot and uses `node_modules.prev` when available. If that dependency tree is missing, the command prints the exact `npm ci` command for the restored lockfile. When a version-transition auth backup exists, `--rollback` offers to restore it after asking; it renames the current `baileys_auth/` first so no live directory is discarded.
 
 ### How to interpret update.sh output
 
@@ -143,8 +147,8 @@ The installed updater uses the checkout recorded at installation. It refreshes t
 - New version applied. Parse the commit subjects to summarize what changed in plain language. Avoid commit hashes and technical jargon when speaking to the user; translate the commit subjects into "what does this mean for them".
 - Example summary: "Actualicé tu conector. Lo nuevo: ahora podés mandar mensajes a grupos por nombre, y hay un comando para listar tus grupos. Probalo cuando quieras."
 
-**Doctor at the end shows FAIL**
-- The update succeeded but the connector landed in a broken state. Run `python3 "__SCRIPTS_DIR__/wa-fix.py" fix` to auto-repair, then re-run doctor.
+**The updater reports that the daemon did not produce a live heartbeat**
+- The updater rolled back the failed update and reloaded daemon and watchdog. Run `python3 "__SCRIPTS_DIR__/wa-fix.py" doctor --json` to inspect the restored install. If the user needs the previous version after a successful update, run `bash "__SCRIPTS_DIR__/update.sh" --rollback`.
 
 ### If the source is unavailable
 

@@ -58,6 +58,7 @@ import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import net from 'net'
+import { createRequire } from 'module'
 import { fileURLToPath } from 'url'
 
 const __dir = path.dirname(fileURLToPath(import.meta.url))
@@ -79,6 +80,7 @@ const INBOX_SUFFIX = process.env.WA_INBOX_SUFFIX || ''
 process.umask(0o077)
 
 const AUTH_DIR = path.join(__dir, 'baileys_auth')
+const BAILEYS_VERSION_FILE = path.join(AUTH_DIR, '.baileys-version')
 const STORE_FILE = path.join(__dir, 'baileys_store.json')
 const STATE_FILE = path.join(__dir, '.daemon_state.json')
 const LOCK_FILE = path.join(__dir, '.daemon.lock')
@@ -103,6 +105,63 @@ const SOCKET_PATH = process.env.WA_SOCKET_PATH || path.join(RUN_DIR, 'daemon.soc
 const LEGACY_SOCKET_PATH = '/tmp/whatsapp-daemon.sock'
 const MSGSTORE_FILE = path.join(__dir, '.message_store.json')
 const HEARTBEAT_FILE = path.join(__dir, '.daemon_heartbeat')
+
+function loadedBaileysVersion() {
+  let entry
+  try { entry = createRequire(import.meta.url).resolve('@whiskeysockets/baileys') } catch (err) {
+    throw new Error(`Cannot resolve loaded Baileys package: ${err.message}`)
+  }
+  let dir = path.dirname(entry)
+  for (let i = 0; i < 12; i++) {
+    const manifest = path.join(dir, 'package.json')
+    try {
+      const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'))
+      if (pkg.name === '@whiskeysockets/baileys' && typeof pkg.version === 'string' && pkg.version) return pkg.version
+    } catch {}
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  throw new Error('Cannot read the version of loaded @whiskeysockets/baileys')
+}
+
+const LOADED_BAILEYS_VERSION = loadedBaileysVersion()
+
+function snapshotAuthDirectory(destination) {
+  fs.mkdirSync(destination, { recursive: false, mode: 0o700 })
+  for (const entry of fs.readdirSync(AUTH_DIR, { withFileTypes: true })) {
+    fs.cpSync(path.join(AUTH_DIR, entry.name), path.join(destination, entry.name), { recursive: true, errorOnExist: true })
+  }
+  const protectModes = (dir) => {
+    fs.chmodSync(dir, 0o700)
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const item = path.join(dir, entry.name)
+      if (entry.isDirectory()) protectModes(item)
+      else if (!entry.isSymbolicLink()) fs.chmodSync(item, 0o600)
+    }
+  }
+  protectModes(destination)
+}
+
+function ensureAuthVersionBackup() {
+  const hasCreds = fs.existsSync(path.join(AUTH_DIR, 'creds.json'))
+  const metadataExists = fs.existsSync(BAILEYS_VERSION_FILE)
+  const previous = metadataExists ? fs.readFileSync(BAILEYS_VERSION_FILE, 'utf8').trim() : ''
+  const needsBackup = (metadataExists && previous !== LOADED_BAILEYS_VERSION) || (!metadataExists && hasCreds)
+  if (needsBackup) {
+    const previousLabel = (previous || 'desconocida').replace(/[^0-9A-Za-z.+-]/g, '_')
+    const stamp = new Date().toISOString().replace(/\D/g, '')
+    const backup = path.join(__dir, `baileys_auth_backup_${previousLabel}_${stamp}`)
+    snapshotAuthDirectory(backup)
+    logger.warn({ backup, previousVersion: previousLabel, loadedVersion: LOADED_BAILEYS_VERSION }, 'Backed up WhatsApp credentials before Baileys version change')
+  }
+  if (!metadataExists || previous !== LOADED_BAILEYS_VERSION) {
+    const temp = `${BAILEYS_VERSION_FILE}.tmp-${process.pid}`
+    fs.writeFileSync(temp, `${LOADED_BAILEYS_VERSION}\n`, { mode: 0o600 })
+    fs.renameSync(temp, BAILEYS_VERSION_FILE)
+    fs.chmodSync(BAILEYS_VERSION_FILE, 0o600)
+  }
+}
 
 // Tunables. Lower keepAlive than Baileys default (30s) reduces 408 timeouts
 // because WhatsApp's server-side timeout is ~30s; missing one ping is fatal.
@@ -1106,6 +1165,10 @@ async function _connect() {
   // Create the directory ourselves with an explicit mode; Baileys would create
   // it with whatever the ambient umask allows.
   fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 })
+  // The clone updater shipped with 2.11/2.12 can replace Baileys before this
+  // daemon runs. Preserve the prior auth bytes before recording the loaded
+  // version, and do this before any socket can inspect or rewrite credentials.
+  ensureAuthVersionBackup()
 
   // Atomic auth store. Baileys writes the Signal key files with a plain
   // writeFile; a kill landing mid-write leaves a corrupt credential whose only

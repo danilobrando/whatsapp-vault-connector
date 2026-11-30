@@ -6,7 +6,7 @@
 
 - `daemon.mjs` y `sync.mjs` cargan Baileys dinámicamente y conservan un resolvedor local si el actualizador 2.x/3.0.x no copia `lib/`. La skill usa el updater instalado y cae al updater del clon si falta.
 - `update.sh` prepara los lockfiles y `npm ci` antes de detener los jobs. El cambio es transaccional: guarda los programas, conserva el lockfile anterior hasta que npm termina, renombra `node_modules` a `.prev`, repone programas/dependencias y vuelve a cargar daemon y watchdog tras errores. El script que se está ejecutando se reemplaza por temporal + `mv`.
-- La guarda semver bloquea el descenso automático desde Baileys 6.17.x a 6.7.24. Afecta a todas las instalaciones 2.11.x y 2.12.x. `--allow-baileys-downgrade` hace un respaldo privado `0700` de `baileys_auth/` antes de seguir.
+- La guarda semver del actualizador nuevo bloquea el descenso desde Baileys 6.17.x a 6.7.24 salvo que se use `--allow-baileys-downgrade`. No alcanza la primera actualización desde un clon 2.11.x/2.12.x: el `update.sh` antiguo hace `git pull` y `npm install`, y baja Baileys sin preguntar. El daemon nuevo respalda byte a byte `baileys_auth/` al arrancar, antes del socket, con modo `0700`; registra la versión nueva después del respaldo. `wa-fix repair` conserva estos respaldos.
 - El SDK MCP está en `scripts/mcp/`, separado del árbol principal. La instalación normal usa `npm ci --omit=dev` y conserva opcionales de plataforma como `sharp`; el SDK separado solo se instala si MCP está habilitado. El launcher migra instalaciones antiguas y el updater deja intactos los registros MCP del usuario.
 - `install.sh` acepta `WA_MCP=true|false`. En stdin no interactivo, sin variable, el valor queda `false`, de modo que una `Y` para Continue mantiene su significado.
 - `--source` de una vez conserva el checkout registrado, el updater avisa cuando una fuente no adelanta la versión instalada, y al lanzar el `update.sh` de un ZIP toma ese paquete antes que otro checkout registrado.
@@ -42,7 +42,7 @@ Con `OUT=../out-310`, `node --test scripts/test/*.test.mjs` terminó con exit 0 
 | `scripts/win/test/fsutil.test.mjs` | 0 |
 | `scripts/win/test/privacy.test.mjs` | 0 |
 
-La prueba de actualización corre `git show v3.0.1:update.sh` y `git show origin/main:update.sh` con HOME temporal y dobles de launchctl/npm/git/sleep/cp. Ambos scripts actualizan contra el árbol 3.1.0; el daemon importó con `lib/` ausente. Otra prueba ejecuta el daemon real con Baileys falso, `VAULT_ROOT` y `WA_INBOX_PATH` temporales, y confirma que la sesión sintética registrada no solicita QR. Esto no verifica credenciales reales 6.17.x → 6.7.24.
+La prueba de actualización corre `git show v3.0.1:update.sh` y `git show origin/main:update.sh` con HOME temporal y dobles de launchctl/npm/git/sleep/cp. Ambas rutas heredadas actualizan contra el árbol 3.1.0; un fixture separado de 2.12 registra que el npm falso instala 6.7.24 sobre 6.17.16 sin que el actualizador se detenga. El daemon importó con `lib/` ausente. Otra prueba ejecuta el daemon real con Baileys falso, `VAULT_ROOT` y `WA_INBOX_PATH` temporales, y confirma respaldo byte a byte y sin duplicado en el segundo arranque. Esto no verifica credenciales reales 6.17.x → 6.7.24.
 
 Los tests de instalador usan nodos/npm/launchctl falsos y HOME aislado; el updater nunca llamó launchctl real. Los mutantes de npm exit 1, cp fallido, downgrade sin indicador, metadatos de versión, source sin avance, bytes/sidecar y registro MCP dejaron el control rojo correspondiente. No instalé dependencias en una cuenta ni ejecuté el instalador sobre una instalación real.
 
@@ -50,8 +50,21 @@ Los tests de instalador usan nodos/npm/launchctl falsos y HOME aislado; el updat
 
 El expediente conserva el `npm audit` de ronda 2: exit 0, JSON válido, 0 avisos, decisión `no afecta` para GHSA-qvv5-jq5g-4cgg; no se regeneró el lockfile. La fuente upstream consultada manualmente el 29-nov-2026 sitúa el rango afectado debajo de 6.7.22 y lista 6.7.22 como corregida.
 
-Sigue abierto si 6.7.24 reutiliza credenciales reales creadas por 6.17.x sin QR. La guarda bloquea la transición por defecto y el override crea respaldo; no prueba compatibilidad. Próximo paso fuera de la ficha: ensayo manual en cuenta de prueba y evaluar `scripts/migrate-jids.py`. No migré instalaciones reales.
+Sigue abierto si 6.7.24 reutiliza credenciales reales creadas por 6.17.x sin QR. El respaldo conserva bytes, pero no prueba compatibilidad. **Condición que bloquea el push a `main`: Danny debe elegir una opción antes del push:** (a) fijar Baileys 6.17.x en Mac y dejar 6.7.24 solo en Windows; o (b) ensayar antes del push la transición 6.17 → 6.7.24 con una cuenta de prueba. No migré instalaciones reales.
 
 ## Publicación
 
-Rama `release/3.1.0`; los cambios de esta ronda quedan listos para commit local. Push sigue desactivado en `NO_PUSH`. No hice push, tag ni release. **Push a `main` = actualización disponible para todas las instalaciones desde clon.** Publicar el release de GitHub es diferente; ambas acciones esperan revisión y un segundo sí.
+Rama `release/3.1.0`; los cambios de esta ronda quedan listos para commit local. Push sigue desactivado en `NO_PUSH`, y además espera la elección de Danny indicada arriba. No hice push, tag ni release. **Push a `main` = actualización disponible para todas las instalaciones desde clon.** Publicar el release de GitHub es diferente; ambas acciones esperan revisión y un segundo sí.
+
+## Ronda 4 — revisión de Opus R3
+
+| Hallazgo | Cambio | Prueba / mutante | Exit |
+|---|---|---|---:|
+| N-1: primera actualización heredada | El daemon respalda byte a byte las credenciales antes del socket y registra `.baileys-version` después; `wa-fix repair` conserva estos respaldos. Notas y skills describen que el actualizador 2.x baja Baileys sin preguntar. | Fixture 2.12 ejecuta `origin/main:update.sh` con 6.17.16 y npm falso: registra instalación 6.7.24. Daemon real + Baileys falso: respaldo byte a byte, segundo arranque sin copia extra; mutante sin llamada de respaldo deja roja la aserción. | 0 |
+| N-2: updater congelado tras pull | Tras `git pull`, el actualizador ejecuta la copia nueva una vez con `WA_UPDATE_REEXEC=1`; valida los archivos después del pull. | Fuente con updater que escribe una marca: queda una sola marca y el update completa. | 0 |
+| N-3: confirmar sin daemon y sin vuelta atrás | Espera hasta 45 s por heartbeat y hace rollback si falta. Conserva programas, plists, skill y locks en `.update-prev/`; agrega `--rollback`, con uso de `node_modules.prev` o el `npm ci` exacto. | Daemon falso que no publica heartbeat: snapshot restaurado y ambos jobs recargados. Rollback tras update bueno restaura bytes anteriores; caso sin árbol previo imprime comando. | 0 |
+| N-4: rollback destructivo | Antes de `UPDATE_STARTED` no restaura archivos vivos; `EXISTED` se registra tras `cp`; `restore_one` copia primero y luego mueve el destino. Si falla rollback, preserva txn y da su ruta. | Doble `cp` falla al respaldar plist: plists, skill, updater y árbol de programas quedan byte a byte; no descarga jobs. | 0 |
+| P2 a–f: stdio MCP, ignore, señales, origen y pruebas | npm del launcher va a stderr y `mcp-server.mjs` se copia al final; `.gitignore` añade patrones sin duplicar; atrapa HUP y limpia transacciones antiguas; `__CLONE_DIR__` usa `SOURCE_TO_REGISTER`; assertions de marcadores vuelven; prueba Baileys marca skip; mutante sidecar usa tmp. | Tests de launcher stdout/stderr, `.gitignore` repetido, stale txn/HUP, skill generada, preflight opcional y sidecar alterado. | 0 |
+| Suites completas | Suite Mac con `OUT=/private/tmp/out-310` y Windows con los mismos artefactos temporales; corrida secuencial para evitar colisión de fixtures de estado del repo. | `node --test --test-concurrency=1 scripts/test/*.test.mjs` (53 pruebas) y `node --test --test-concurrency=1 scripts/win/test/*.test.mjs` (25 pruebas). | 0 |
+
+Artefactos validados en temporal: Mac 24 archivos, SHA-256 `e8c8148746bc2178cd28f44147c109488cfba00ec899139004f15f5490dcfc10`; Windows 2301 entradas, SHA-256 `14d2c33e814c133b664ce99bbfdec79bd0c7d7ba0beec38de368329606a19606`. Los cambios entran en el ZIP Mac y requieren que el orquestador vuelva a armar `../out-310`. El sistema de archivos de esta sesión permite escribir en el repo y en `/private/tmp`, pero no en el `../out-310` hermano; por eso no sustituí allí los ZIP.

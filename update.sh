@@ -5,6 +5,9 @@ set -Eeuo pipefail
 PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
 SOURCE_ARG=""
 ALLOW_BAILEYS_DOWNGRADE=false
+ROLLBACK_MODE=false
+ORIGINAL_ARGS=("$@")
+ORIGINAL_ARG_COUNT=$#
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --source)
@@ -12,7 +15,9 @@ while [ "$#" -gt 0 ]; do
       SOURCE_ARG="$2"; shift 2 ;;
     --allow-baileys-downgrade)
       ALLOW_BAILEYS_DOWNGRADE=true; shift ;;
-    *) echo "usage: $0 [--source <checkout-or-extracted-package>] [--allow-baileys-downgrade]" >&2; exit 2 ;;
+    --rollback)
+      ROLLBACK_MODE=true; shift ;;
+    *) echo "usage: $0 [--source <checkout-or-extracted-package>] [--allow-baileys-downgrade] [--rollback]" >&2; exit 2 ;;
   esac
 done
 
@@ -29,6 +34,182 @@ if [ -z "$SCRIPTS_DIR" ] || [ ! -d "$SCRIPTS_DIR" ]; then
   echo "update: cannot read a valid WorkingDirectory from $DAEMON_PLIST" >&2
   exit 1
 fi
+
+if [ "$ROLLBACK_MODE" = true ]; then
+  [ -z "$SOURCE_ARG" ] && [ "$ALLOW_BAILEYS_DOWNGRADE" = false ] || {
+    echo "update: --rollback cannot be combined with other options" >&2; exit 2;
+  }
+  PREV_ROOT="$SCRIPTS_DIR/.update-prev"
+  PREV_DIR="$(python3 - "$PREV_ROOT" <<'PYEOF'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+items = [p for p in root.iterdir() if p.is_dir() and not p.name.startswith('.') and (p / 'manifest.json').is_file()] if root.is_dir() else []
+if items:
+    print(max(items, key=lambda p: p.stat().st_mtime_ns))
+PYEOF
+)"
+  if [ -z "$PREV_DIR" ]; then
+    echo "update: no successful update snapshot found in $PREV_ROOT" >&2
+    exit 1
+  fi
+  AUTH_BACKUP="$(python3 - "$SCRIPTS_DIR" <<'PYEOF'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+items = [p for p in root.glob('baileys_auth_backup_*') if p.is_dir()]
+if items:
+    print(max(items, key=lambda p: p.stat().st_mtime_ns))
+PYEOF
+)"
+  RESTORE_AUTH_BACKUP=""
+  if [ -n "$AUTH_BACKUP" ]; then
+    if [ -r /dev/tty ]; then
+      printf 'update: restore credentials from %s? Current baileys_auth/ will be renamed first. [y/N] ' "$AUTH_BACKUP" >/dev/tty
+      IFS= read -r answer </dev/tty || answer=""
+      case "$answer" in y|Y|yes|YES) RESTORE_AUTH_BACKUP="$AUTH_BACKUP" ;; esac
+    else
+      echo "update: a credentials snapshot is available at $AUTH_BACKUP; rerun --rollback in a terminal to choose it."
+    fi
+  fi
+  launchctl unload "$DAEMON_PLIST" >/dev/null 2>&1 || true
+  launchctl unload "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
+  if python3 - "$SCRIPTS_DIR" "$PREV_DIR" "$RESTORE_AUTH_BACKUP" <<'PYEOF'
+import json, os, pathlib, shutil, sys, time
+scripts = pathlib.Path(sys.argv[1])
+snapshot = pathlib.Path(sys.argv[2])
+auth_backup = pathlib.Path(sys.argv[3]) if sys.argv[3] else None
+manifest = json.loads((snapshot / 'manifest.json').read_text(encoding='utf-8'))
+work = snapshot / f".rollback-{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
+prepared, current = work / 'prepared', work / 'current'
+prepared.mkdir(parents=True)
+current.mkdir()
+entries = manifest['entries']
+
+def copy_any(src, dst):
+    if src.is_dir() and not src.is_symlink():
+        shutil.copytree(src, dst, symlinks=True)
+    elif src.is_symlink():
+        os.symlink(os.readlink(src), dst)
+    else:
+        shutil.copy2(src, dst, follow_symlinks=False)
+
+def remove_any(p):
+    if p.is_dir() and not p.is_symlink(): shutil.rmtree(p)
+    else: p.unlink(missing_ok=True)
+
+def swap_dependency(name):
+    live = scripts / name
+    old = scripts / (name + '.prev')
+    if not old.exists(): return False
+    new_slot = work / (name.replace('/', '-') + '.new')
+    had_live = live.exists() or live.is_symlink()
+    if had_live: os.replace(live, new_slot)
+    try:
+        os.replace(old, live)
+        if had_live: os.replace(new_slot, old)
+    except Exception:
+        if live.exists() or live.is_symlink(): os.replace(live, old)
+        if had_live and (new_slot.exists() or new_slot.is_symlink()): os.replace(new_slot, live)
+        raise
+    swapped_deps.append((live, old, new_slot, had_live))
+    return True
+
+changed = []
+deps = []
+swapped_deps = []
+staged_paths = []
+try:
+    deps.append(('node_modules', swap_dependency('node_modules')))
+    deps.append(('mcp/node_modules', swap_dependency('mcp/node_modules')))
+    for i, entry in enumerate(entries):
+        target = pathlib.Path(entry['path'])
+        if not target.is_absolute(): raise RuntimeError(f"unsafe rollback path: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        saved = snapshot / 'backup' / str(i)
+        staged = target.parent / f".{target.name}.update-rollback-new-{os.getpid()}-{i}"
+        staged_paths.append(staged)
+        if entry['existed']:
+            if not saved.exists() and not saved.is_symlink(): raise RuntimeError(f"missing saved file: {saved}")
+            copy_any(saved, staged)
+        if target.exists() or target.is_symlink():
+            old = current / str(i)
+            old.parent.mkdir(parents=True, exist_ok=True)
+            copy_any(target, old)
+            remove_any(target)
+        else:
+            old = None
+        changed.append((target, old, entry['existed']))
+        if entry['existed']:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged, target)
+    if auth_backup:
+        auth = scripts / 'baileys_auth'
+        auth_new = scripts / f".baileys_auth.restore-{os.getpid()}"
+        auth_old = scripts / f"baileys_auth_before_rollback_{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
+        copy_any(auth_backup, auth_new)
+        for base, dirs, files in os.walk(auth_new):
+            os.chmod(base, 0o700)
+            for filename in files:
+                item = os.path.join(base, filename)
+                if not os.path.islink(item): os.chmod(item, 0o600)
+        if auth.exists(): os.replace(auth, auth_old)
+        try: os.replace(auth_new, auth)
+        except Exception:
+            if auth_old.exists(): os.replace(auth_old, auth)
+            raise
+except Exception as err:
+    for staged in staged_paths:
+        try: remove_any(staged)
+        except Exception: pass
+    for target, old, existed in reversed(changed):
+        try:
+            if target.exists() or target.is_symlink(): remove_any(target)
+            if old and (old.exists() or old.is_symlink()):
+                restore = target.parent / f".{target.name}.update-rollback-restore-{os.getpid()}"
+                copy_any(old, restore)
+                os.replace(restore, target)
+        except Exception: pass
+    for live, old, new_slot, had_live in reversed(swapped_deps):
+        try:
+            if had_live:
+                if old.exists() or old.is_symlink(): os.replace(old, new_slot)
+                if live.exists() or live.is_symlink(): os.replace(live, old)
+                if new_slot.exists() or new_slot.is_symlink(): os.replace(new_slot, live)
+            elif live.exists() or live.is_symlink():
+                os.replace(live, old)
+        except Exception: pass
+    print(f"update: rollback failed; recovery material remains at {work}: {err}", file=sys.stderr)
+    raise SystemExit(1)
+
+print(f"update: restored programs and launch agents from {snapshot}")
+if not deps[0][1]:
+    print(f"update: previous dependency tree is unavailable; run: cd {__import__('shlex').quote(str(scripts))} && npm ci --omit=dev")
+if not deps[1][1]:
+    print(f"update: previous MCP dependency tree is unavailable; run: cd {__import__('shlex').quote(str(scripts / 'mcp'))} && npm ci --omit=dev")
+if auth_backup: print(f"update: credentials restored from {auth_backup}; the prior live directory remains beside it.")
+shutil.rmtree(work, ignore_errors=True)
+PYEOF
+  then
+    launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
+    launchctl load "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
+    exit 0
+  else
+    launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
+    launchctl load "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
+    exit 1
+  fi
+fi
+
+python3 - "$SCRIPTS_DIR" <<'PYEOF'
+import pathlib, shutil, sys, time
+root = pathlib.Path(sys.argv[1])
+cutoff = time.time() - 24 * 60 * 60
+for item in root.glob('.update-txn.*'):
+    try:
+        if item.is_dir() and item.stat().st_mtime < cutoff:
+            shutil.rmtree(item)
+    except OSError:
+        pass
+PYEOF
 
 REGISTERED_SOURCE="$(cat "$SCRIPTS_DIR/.connector-source" 2>/dev/null || true)"
 USE_REGISTERED_SOURCE=false
@@ -51,6 +232,25 @@ else
 fi
 
 SOURCE_SCRIPTS="$SOURCE_DIR/scripts"
+# A registered checkout follows main. Explicit --source is an exact snapshot.
+if [ "$USE_REGISTERED_SOURCE" = true ] && [ -d "$SOURCE_DIR/.git" ]; then
+  git -C "$SOURCE_DIR" pull --ff-only origin main
+fi
+
+# A clone's installed updater is frozen at its install version. Once pull has
+# fetched a newer updater, hand the transaction to that copy exactly once.
+if [ -f "$SOURCE_DIR/update.sh" ] && [ "${WA_UPDATE_REEXEC:-0}" != 1 ] \
+  && ! cmp -s "$SOURCE_DIR/update.sh" "${BASH_SOURCE[0]}"; then
+  export WA_UPDATE_REEXEC=1
+  if [ "$ORIGINAL_ARG_COUNT" -gt 0 ]; then
+    exec bash "$SOURCE_DIR/update.sh" "${ORIGINAL_ARGS[@]}"
+  else
+    exec bash "$SOURCE_DIR/update.sh"
+  fi
+fi
+
+# Validate after pull/re-exec so a newly introduced or removed file is judged
+# against the current checkout, not the stale updater's pre-pull view.
 for required in package.json package-lock.json daemon.mjs sync.mjs send.mjs send-document.mjs \
   download_wa_photo.mjs atomic-auth-state.mjs wa-fix.py wa-watchdog.sh run-daemon.sh \
   lib/baileys-compat.mjs mcp/mcp-server.mjs mcp/package.json mcp/package-lock.json; do
@@ -66,11 +266,6 @@ for required in whatsapp-daemon.plist.template whatsapp-watchdog.plist.template 
 done
 if [ ! -f "$SOURCE_DIR/README.md" ] || [ ! -f "$SOURCE_DIR/update.sh" ]; then
   echo "update: source is incomplete; missing README.md or update.sh" >&2; exit 1
-fi
-
-# A registered checkout follows main. Explicit --source is an exact snapshot.
-if [ "$USE_REGISTERED_SOURCE" = true ] && [ -d "$SOURCE_DIR/.git" ]; then
-  git -C "$SOURCE_DIR" pull --ff-only origin main
 fi
 
 SENDER="$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:WA_SENDER_NAME' "$DAEMON_PLIST" 2>/dev/null || echo Me)"
@@ -173,8 +368,10 @@ if [ "$MCP_ENABLED" = true ] && { [ ! -f "$SCRIPTS_DIR/mcp/node_modules/@modelco
 fi
 
 TXN_DIR="$(mktemp -d "$SCRIPTS_DIR/.update-txn.XXXXXX")"
+printf '%s\n' "$$" > "$TXN_DIR/owner-pid"
 COMMITTED=false
 UPDATE_STARTED=false
+ROLLBACK_ERRORS=false
 MAIN_PREV_MOVED=false
 MAIN_NEW_INSTALLED=false
 MAIN_OLD_PREV_MOVED=false
@@ -187,62 +384,90 @@ mkdir -p "$TXN_DIR/payload" "$TXN_DIR/backup" "$TXN_DIR/trash"
 
 cleanup() {
   if [ -n "${TXN_DIR:-}" ] && [ -d "$TXN_DIR" ]; then rm -rf "$TXN_DIR"; fi
+  if [ "${COMMITTED:-false}" != true ] && [ -n "${PREV_PENDING:-}" ] && [ -d "$PREV_PENDING" ]; then
+    rm -rf "$PREV_PENDING"
+  fi
 }
 
 restore_one() {
   local index="$1" target="${PATHS[$1]}" saved="$TXN_DIR/backup/$1"
-  if [ -e "$target" ]; then mv "$target" "$TXN_DIR/trash/restore-$index" 2>/dev/null || true; fi
   if grep -qx "$index" "$EXISTED"; then
+    local staged="${target}.update-restore-$$-$index" old="$TXN_DIR/trash/restore-$index"
     mkdir -p "$(dirname "$target")"
-    cp -Rp "$saved" "$TXN_DIR/trash/restore-$index.new"
-    mv "$TXN_DIR/trash/restore-$index.new" "$target"
+    if ! cp -Rp "$saved" "$staged"; then rm -rf "$staged"; return 1; fi
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      if ! mv "$target" "$old"; then rm -rf "$staged"; return 1; fi
+    fi
+    if ! mv "$staged" "$target"; then
+      [ ! -e "$old" ] || mv "$old" "$target" || true
+      rm -rf "$staged"
+      return 1
+    fi
+  elif [ -e "$target" ] || [ -L "$target" ]; then
+    mv "$target" "$TXN_DIR/trash/restore-$index" || return 1
   fi
+  return 0
 }
 
 rollback() {
   local status="$1"
+  local failed=false
   set +e
   if [ "$UPDATE_STARTED" = true ]; then
     launchctl unload "$DAEMON_PLIST" >/dev/null 2>&1 || true
     launchctl unload "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
   fi
   if [ "$MAIN_NEW_INSTALLED" = true ] && [ -e "$SCRIPTS_DIR/node_modules" ]; then
-    mv "$SCRIPTS_DIR/node_modules" "$TXN_DIR/trash/failed-node_modules"
+    mv "$SCRIPTS_DIR/node_modules" "$TXN_DIR/trash/failed-node_modules" || failed=true
   fi
   if [ "$MAIN_PREV_MOVED" = true ] && [ -e "$SCRIPTS_DIR/node_modules.prev" ]; then
-    mv "$SCRIPTS_DIR/node_modules.prev" "$SCRIPTS_DIR/node_modules"
+    mv "$SCRIPTS_DIR/node_modules.prev" "$SCRIPTS_DIR/node_modules" || failed=true
   fi
   if [ "$MAIN_OLD_PREV_MOVED" = true ] && [ -e "$TXN_DIR/old-node_modules.prev" ]; then
-    mv "$TXN_DIR/old-node_modules.prev" "$SCRIPTS_DIR/node_modules.prev"
+    mv "$TXN_DIR/old-node_modules.prev" "$SCRIPTS_DIR/node_modules.prev" || failed=true
   fi
   if [ "$MCP_NEW_INSTALLED" = true ] && [ -e "$SCRIPTS_DIR/mcp/node_modules" ]; then
-    mv "$SCRIPTS_DIR/mcp/node_modules" "$TXN_DIR/trash/failed-mcp-node_modules"
+    mv "$SCRIPTS_DIR/mcp/node_modules" "$TXN_DIR/trash/failed-mcp-node_modules" || failed=true
   fi
   if [ "$MCP_PREV_MOVED" = true ] && [ -e "$SCRIPTS_DIR/mcp/node_modules.prev" ]; then
-    mv "$SCRIPTS_DIR/mcp/node_modules.prev" "$SCRIPTS_DIR/mcp/node_modules"
+    mv "$SCRIPTS_DIR/mcp/node_modules.prev" "$SCRIPTS_DIR/mcp/node_modules" || failed=true
   fi
   if [ "$MCP_OLD_PREV_MOVED" = true ] && [ -e "$TXN_DIR/old-mcp-node_modules.prev" ]; then
-    mv "$TXN_DIR/old-mcp-node_modules.prev" "$SCRIPTS_DIR/mcp/node_modules.prev"
+    mv "$TXN_DIR/old-mcp-node_modules.prev" "$SCRIPTS_DIR/mcp/node_modules.prev" || failed=true
   fi
-  for ((i=${#PATHS[@]}-1; i>=0; i--)); do restore_one "$i"; done
   if [ "$UPDATE_STARTED" = true ]; then
-    launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
-    launchctl load "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
+    for ((i=${#PATHS[@]}-1; i>=0; i--)); do restore_one "$i" || failed=true; done
   fi
-  echo "update: failed; restored the previous programs, dependencies and launchd jobs." >&2
+  if [ "$UPDATE_STARTED" = true ]; then
+    launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || failed=true
+    launchctl load "$WATCHDOG_PLIST" >/dev/null 2>&1 || failed=true
+  fi
+  if [ "$failed" = true ]; then
+    ROLLBACK_ERRORS=true
+    echo "update: failed; rollback was incomplete." >&2
+  else
+    echo "update: failed; restored the previous programs, dependencies and launchd jobs." >&2
+  fi
   return "$status"
 }
 
 on_exit() {
   local status=$?
   trap - EXIT
-  if [ "$COMMITTED" != true ]; then rollback "$status" || true; fi
-  cleanup
+  if [ "$COMMITTED" != true ]; then
+    rollback "$status" || true
+  fi
+  if [ "$ROLLBACK_ERRORS" = true ]; then
+    echo "update: rollback had errors; transaction files were kept at $TXN_DIR" >&2
+  else
+    cleanup
+  fi
   exit "$status"
 }
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # Stage every source file first. In particular, npm ci runs in these temporary
 # package trees so a failed install cannot remove the live node_modules.
@@ -278,17 +503,31 @@ PATHS=(
   "$SCRIPTS_DIR/package.json" "$SCRIPTS_DIR/package-lock.json"
   "$SCRIPTS_DIR/mcp/package.json" "$SCRIPTS_DIR/mcp/package-lock.json"
   "$SCRIPTS_DIR/templates" "$SCRIPTS_DIR/README.md" "$SCRIPTS_DIR/update.sh"
-  "$SCRIPTS_DIR/.connector-source" "$SCRIPTS_DIR/.mcp-enabled"
+  "$SCRIPTS_DIR/.connector-source" "$SCRIPTS_DIR/.mcp-enabled" "$SCRIPTS_DIR/.gitignore"
   "$DAEMON_PLIST" "$WATCHDOG_PLIST" "$HOME/.claude/whatsapp-mcp.sh"
   "$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
 )
 for i in "${!PATHS[@]}"; do
   if [ -e "${PATHS[$i]}" ]; then
-    printf '%s\n' "$i" >> "$EXISTED"
-    mkdir -p "$TXN_DIR/backup"
     cp -Rp "${PATHS[$i]}" "$TXN_DIR/backup/$i"
+    printf '%s\n' "$i" >> "$EXISTED"
   fi
 done
+
+# Keep a durable copy of the previous programs, launch agents, skill, and lock
+# files. It becomes a rollback point only after the new daemon passes health.
+PREV_ID="${INSTALLED_VERSION:-unknown}_$(date +%Y%m%d%H%M%S)-$$"
+mkdir -p "$SCRIPTS_DIR/.update-prev"
+PREV_PENDING="$SCRIPTS_DIR/.update-prev/.pending-$PREV_ID"
+mkdir -p "$PREV_PENDING/backup"
+cp -Rp "$TXN_DIR/backup/." "$PREV_PENDING/backup/"
+python3 - "$PREV_PENDING/manifest.json" "$EXISTED" "${PATHS[@]}" <<'PYEOF'
+import json, pathlib, sys
+out, exists_file, *paths = sys.argv[1:]
+existed = set(pathlib.Path(exists_file).read_text(encoding='utf-8').splitlines())
+entries = [{'path': p, 'existed': str(i) in existed} for i, p in enumerate(paths)]
+pathlib.Path(out).write_text(json.dumps({'entries': entries}, indent=2) + '\n', encoding='utf-8')
+PYEOF
 
 atomic_copy() {
   local source="$1" target="$2"
@@ -300,7 +539,7 @@ atomic_copy() {
 
 substitute() {
   python3 - "$1" "$2" "$SCRIPTS_DIR" "$LABEL_D" "$LABEL_W" "$SENDER" "$TZ_VALUE" "$SUFFIX" \
-    "$ALERT_EMAIL" "$ALERT_COMMAND" "$MAIL_SENDER" "$SOURCE_DIR" <<'PYEOF'
+    "$ALERT_EMAIL" "$ALERT_COMMAND" "$MAIL_SENDER" "$SOURCE_TO_REGISTER" <<'PYEOF'
 import sys
 (template, out, scripts_dir, label_d, label_w, sender, tz, suffix,
  alert_email, alert_cmd, mail_sender, source_dir) = sys.argv[1:]
@@ -322,6 +561,15 @@ atomic_dir() {
   mkdir -p "$(dirname "$target")"
   if [ -e "$target" ]; then mv "$target" "$trash"; fi
   mv "$staged" "$target"
+}
+
+ensure_gitignore_entries() {
+  local entry
+  for entry in 'node_modules.prev/' 'mcp/node_modules.prev/' '.update-txn.*/' '.update-prev/'; do
+    if ! grep -Fqx "$entry" "$SCRIPTS_DIR/.gitignore" 2>/dev/null; then
+      printf '%s\n' "$entry" >> "$SCRIPTS_DIR/.gitignore"
+    fi
+  done
 }
 
 UPDATE_STARTED=true
@@ -371,6 +619,7 @@ printf '%s\n' "$SOURCE_TO_REGISTER" > "$TXN_DIR/connector-source"
 printf '%s\n' "$MCP_ENABLED" > "$TXN_DIR/mcp-enabled"
 atomic_copy "$TXN_DIR/connector-source" "$SCRIPTS_DIR/.connector-source"
 atomic_copy "$TXN_DIR/mcp-enabled" "$SCRIPTS_DIR/.mcp-enabled"
+ensure_gitignore_entries
 chmod +x "$SCRIPTS_DIR/run-daemon.sh" "$SCRIPTS_DIR/wa-watchdog.sh" "$SCRIPTS_DIR/wa-fix.py"
 
 mkdir -p "$HOME/Library/LaunchAgents"
@@ -408,10 +657,42 @@ fi
 
 # Replace the currently running updater by renaming a completed temporary file.
 atomic_copy "$TXN_DIR/payload/update.sh" "$SCRIPTS_DIR/update.sh"
+rm -f "$SCRIPTS_DIR/.daemon_heartbeat"
 launchctl load "$DAEMON_PLIST"
 launchctl load "$WATCHDOG_PLIST"
-sleep 8
-WHATSAPP_DAEMON_LABEL="$LABEL_D" WHATSAPP_WATCHDOG_LABEL="$LABEL_W" python3 "$SCRIPTS_DIR/wa-fix.py" doctor || true
+
+HEALTH_SECONDS="${WA_UPDATE_HEALTH_SECONDS:-45}"
+case "$HEALTH_SECONDS" in ''|*[!0-9]*) echo "update: WA_UPDATE_HEALTH_SECONDS must be a non-negative integer" >&2; exit 2 ;; esac
+HEALTH_OK=false
+HEALTH_ELAPSED=0
+while [ "$HEALTH_ELAPSED" -le "$HEALTH_SECONDS" ]; do
+  if python3 - "$SCRIPTS_DIR/.daemon_heartbeat" "${WA_UPDATE_HEARTBEAT_MAX_AGE_SECONDS:-25}" <<'PYEOF'
+import json, os, pathlib, sys, time
+p = pathlib.Path(sys.argv[1])
+try:
+    data = json.loads(p.read_text(encoding='utf-8'))
+    age = time.time() - p.stat().st_mtime
+    pid = int(data['pid'])
+    os.kill(pid, 0)
+    raise SystemExit(0 if 0 <= age <= int(sys.argv[2]) else 1)
+except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+    raise SystemExit(1)
+PYEOF
+  then
+    HEALTH_OK=true
+    break
+  fi
+  [ "$HEALTH_ELAPSED" -ge "$HEALTH_SECONDS" ] && break
+  sleep 1
+  HEALTH_ELAPSED=$((HEALTH_ELAPSED + 1))
+done
+if [ "$HEALTH_OK" != true ]; then
+  echo "update: daemon did not produce a live heartbeat within ${HEALTH_SECONDS}s; rolling back" >&2
+  exit 1
+fi
+
+mv "$PREV_PENDING" "$SCRIPTS_DIR/.update-prev/$PREV_ID"
+PREV_PENDING=""
 
 COMMITTED=true
-echo "update: complete from $SOURCE_DIR; MCP=$MCP_ENABLED; authentication directory preserved"
+echo "update: complete from $SOURCE_DIR; MCP=$MCP_ENABLED; authentication directory preserved; rollback snapshot .update-prev/$PREV_ID"

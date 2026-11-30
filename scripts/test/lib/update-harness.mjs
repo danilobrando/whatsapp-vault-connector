@@ -18,13 +18,14 @@ const plist = (scriptsDir, env = {}) => `<?xml version="1.0" encoding="UTF-8"?>\
 function putStub(bin, name) {
   const file = path.join(bin, name)
   let body = '#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$STUB_LOG"\n'
-  if (name === 'npm') body += 'if [ "${STUB_NPM_FAIL:-0}" = 1 ]; then exit 1; fi\nif [ "${1:-}" = ci ]; then mkdir -p node_modules; printf "synthetic dependency install\\n" > node_modules/.stub-installed; case "$PWD" in */mcp|*/stage-mcp) mkdir -p node_modules/@modelcontextprotocol/sdk; printf \'{\\"version\\":\\"1.32.2\\"}\\n\' > node_modules/@modelcontextprotocol/sdk/package.json ;; esac; fi\n'
-  if (name === 'cp') body += 'for arg in "$@"; do case "$arg" in *"${STUB_CP_FAIL_MATCH:-never}"*) if [ -n "${STUB_CP_FAIL_MATCH:-}" ] && grep -q "launchctl unload" "$STUB_LOG"; then printf "cp injected failure\\n" >> "$STUB_LOG"; exit 1; fi ;; esac; done\nexec /bin/cp "$@"\n'
+  if (name === 'npm') body += 'if [ "${STUB_NPM_FAIL:-0}" = 1 ]; then exit 1; fi\nif [ "${STUB_NPM_EMIT_OUTPUT:-0}" = 1 ]; then printf "synthetic npm stdout\\n"; fi\nif [ "${1:-}" = ci ] || [ "${1:-}" = install ]; then version="$(node -e "const l=require(process.cwd()+\'/package-lock.json\'); process.stdout.write(l.packages?.[\'node_modules/@whiskeysockets/baileys\']?.version||\'\')")"; if [ -n "${STUB_NPM_VERSION_LOG:-}" ]; then printf "%s\\n" "$version" >> "$STUB_NPM_VERSION_LOG"; fi; mkdir -p node_modules; printf "synthetic dependency install\\n" > node_modules/.stub-installed; if [ -n "$version" ]; then mkdir -p node_modules/@whiskeysockets/baileys; printf \'{"version":"%s"}\\n\' "$version" > node_modules/@whiskeysockets/baileys/package.json; fi; case "$PWD" in */mcp|*/stage-mcp) mkdir -p node_modules/@modelcontextprotocol/sdk; printf \'{\\"version\\":\\"1.32.2\\"}\\n\' > node_modules/@modelcontextprotocol/sdk/package.json ;; esac; fi\n'
+  if (name === 'cp') body += 'for arg in "$@"; do case "$arg" in *"${STUB_CP_FAIL_MATCH:-never}"*) if [ -n "${STUB_CP_FAIL_MATCH:-}" ] && { [ "${STUB_CP_FAIL_ALWAYS:-0}" = 1 ] || grep -q "launchctl unload" "$STUB_LOG"; }; then printf "cp injected failure\\n" >> "$STUB_LOG"; exit 1; fi ;; esac; done\nexec /bin/cp "$@"\n'
+  else if (name === 'sleep') body += 'if [ "${STUB_DAEMON_NEVER_START:-0}" != 1 ] && [ -n "${STUB_HEARTBEAT_FILE:-}" ] && grep -q "launchctl load .*daemon\\.plist" "$STUB_LOG"; then printf \'{"pid":%s}\\n\' "$PPID" > "$STUB_HEARTBEAT_FILE"; fi\nexit 0\n'
   else body += 'exit 0\n'
   fs.writeFileSync(file, body, { mode: 0o755 })
 }
 
-export function createUpdateFixture({ mcp = 'false' } = {}) {
+export function createUpdateFixture({ mcp = 'false', installedBaileysVersion = '6.7.24', installedConnectorVersion = '3.0.1' } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 's3-0963-update-'))
   const home = path.join(temp, 'home')
   const source = path.join(temp, 'package')
@@ -61,9 +62,9 @@ export function createUpdateFixture({ mcp = 'false' } = {}) {
   fs.chmodSync(installScript, 0o755)
   fs.writeFileSync(path.join(scriptsDir, '.mcp-enabled'), `${mcp}\n`)
   fs.writeFileSync(path.join(scriptsDir, 'package-lock.json'), '{"old-lock":true}\n')
-  fs.writeFileSync(path.join(scriptsDir, 'package.json'), '{"name":"old-install","version":"3.0.1"}\n')
+  fs.writeFileSync(path.join(scriptsDir, 'package.json'), `{"name":"old-install","version":"${installedConnectorVersion}"}\n`)
   fs.mkdirSync(path.join(scriptsDir, 'node_modules/@whiskeysockets/baileys'), { recursive: true })
-  fs.writeFileSync(path.join(scriptsDir, 'node_modules/@whiskeysockets/baileys/package.json'), '{"version":"6.7.24"}\n')
+  fs.writeFileSync(path.join(scriptsDir, 'node_modules/@whiskeysockets/baileys/package.json'), `{"version":"${installedBaileysVersion}"}\n`)
   fs.writeFileSync(path.join(scriptsDir, 'node_modules/old-module.txt'), 'old dependencies stay until commit\n')
   fs.writeFileSync(path.join(scriptsDir, 'node_modules/.keep'), 'original live node_modules\n')
   if (mcp === 'true') {
@@ -85,6 +86,9 @@ export function createUpdateFixture({ mcp = 'false' } = {}) {
     HOME: home,
     PATH: `${stubBin}:${process.env.PATH}`,
     STUB_LOG: log,
+    STUB_NPM_VERSION_LOG: path.join(temp, 'npm-versions.log'),
+    STUB_HEARTBEAT_FILE: path.join(scriptsDir, '.daemon_heartbeat'),
+    WA_UPDATE_HEALTH_SECONDS: '2',
     WHATSAPP_DAEMON_LABEL: daemonLabel,
     WHATSAPP_WATCHDOG_LABEL: watchdogLabel,
   }
@@ -102,7 +106,7 @@ export function assertIsolatedDoubles(fixture) {
 
 export function runUpdate(fixture, extra = []) {
   assertIsolatedDoubles(fixture)
-  return spawnSync('/bin/bash', [fixture.installScript, ...extra], { env: fixture.env, encoding: 'utf8' })
+  return spawnSync('/bin/bash', [fixture.installScript, ...extra], { env: fixture.env, encoding: 'utf8', timeout: 20000 })
 }
 
 export function snapshotFiles(root) {

@@ -22,14 +22,16 @@ if [ ! -f "$MCP_DIR/mcp-server.mjs" ]; then
     exit 1
   fi
   mkdir -p "$MCP_DIR"
-  for file in mcp-server.mjs package.json package-lock.json; do
+  for file in package.json package-lock.json; do
     cp "$SOURCE_MCP_DIR/$file" "$MCP_DIR/$file.new"
     mv -f "$MCP_DIR/$file.new" "$MCP_DIR/$file"
   done
+  cp "$SOURCE_MCP_DIR/mcp-server.mjs" "$MCP_DIR/mcp-server.mjs.new"
+  mv -f "$MCP_DIR/mcp-server.mjs.new" "$MCP_DIR/mcp-server.mjs"
 fi
 
 if [ ! -f "$MCP_DIR/node_modules/@modelcontextprotocol/sdk/package.json" ]; then
-  (cd "$MCP_DIR" && npm ci --omit=dev)
+  (cd "$MCP_DIR" && npm ci --omit=dev) >&2
 fi
 
 cd "$SCRIPTS_DIR" && exec node mcp/mcp-server.mjs

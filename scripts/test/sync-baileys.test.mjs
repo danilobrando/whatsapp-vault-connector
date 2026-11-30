@@ -39,9 +39,8 @@ test('rejects a Baileys shape without the status-broadcast helper the daemon cal
   assert.throws(() => resolveBaileys({ ...missing, default: () => 'socket' }), /isJidStatusBroadcast export not found/)
 })
 
-test('resolves the installed Baileys package when node_modules is present', async () => {
-  const installed = path.join(ROOT, 'scripts/node_modules/@whiskeysockets/baileys/package.json')
-  if (!fs.existsSync(installed)) return
+const installedBaileysManifest = path.join(ROOT, 'scripts/node_modules/@whiskeysockets/baileys/package.json')
+test('resolves the installed Baileys package when node_modules is present', { skip: !fs.existsSync(installedBaileysManifest) }, async () => {
   const real = await import('@whiskeysockets/baileys')
   const resolved = resolveBaileys(real)
   for (const name of ['makeWASocket', 'useMultiFileAuthState', 'fetchLatestBaileysVersion', 'DisconnectReason', 'isJidGroup', 'isJidStatusBroadcast', 'downloadMediaMessage']) {

@@ -1205,16 +1205,18 @@ def _purge_pair_artifacts() -> None:
 
 
 def _prune_repair_backups(keep: int = 2) -> str:
-    """Keep the N most recent pre-repair backups, delete the rest.
+    """Keep the N most recent re-pair backups, delete the rest.
 
     Each re-pair snapshots baileys_auth/ and nothing ever removed the snapshot.
     By Sep-2026 that was 369 MB across 8 directories of historical Signal
     identities going back to April — every one of them a full credential for
     this account, and all of them inside Time Machine's scope.
+
+    Version-transition backups are deliberately excluded. They are the only
+    recovery path for a Baileys downgrade, so repair must never prune them.
     """
     backups = sorted(
         [d for d in SCRIPT_DIR.glob("baileys_auth_pre_repair_*") if d.is_dir()]
-        + [d for d in SCRIPT_DIR.glob("baileys_auth_backup_*") if d.is_dir()]
         + [d for d in SCRIPT_DIR.glob("baileys_auth_sessions_backup_*") if d.is_dir()],
         key=lambda d: d.stat().st_mtime)
     removed = []

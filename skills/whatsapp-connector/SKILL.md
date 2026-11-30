@@ -118,6 +118,33 @@ Messages that arrived during the outage are not recoverable. They are on the
 user's phone; they were never delivered to this machine. Say so plainly rather
 than implying a repair backfills them.
 
+## Mac 3.1 update and rollback
+
+The first update from a registered 2.11/2.12 clone runs its old updater. After
+`git pull`, it installs the new lockfile with `npm install` and silently lowers
+Baileys from 6.17.x to 6.7.24. When the new daemon starts, it copies the old
+`baileys_auth/` bytes to a private
+`baileys_auth_backup_<previous-version>_<date>/` directory (mode `0700`) before
+writing the loaded version to `.baileys-version` and opening the socket. The
+backup preserves the old credentials, but does not prove that 6.7.24 can use
+them without a QR. Recommend a test account before this transition. The
+daemon's version backups are kept by `wa-fix repair`.
+
+The new updater's semver guard applies when that updater is run directly from a
+Mac ZIP or with `--source`; it does not protect the first clone update performed
+by 2.x. The updater waits up to 45 seconds for a live daemon heartbeat, and it
+keeps a successful update's old programs, plists, skill, and lockfiles under
+`.update-prev/`. To return to the latest successful snapshot, run:
+
+```bash
+bash "$WA/update.sh" --rollback
+```
+
+Rollback uses `node_modules.prev` if present. Otherwise it prints the exact
+`npm ci` command for the restored lockfile. If a version-transition auth backup
+exists, it asks before restoring it and renames the current `baileys_auth/`
+first.
+
 ## Language
 
 Speak the user's language. Never make them say "daemon", "Baileys" or "Signal

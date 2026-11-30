@@ -168,6 +168,11 @@ bash "<vault>/connectors/whatsapp/update.sh"
 It uses the checkout registered at install, preserves your settings and MCP
 choice, and prepares `npm ci` from the lockfiles before replacing the running
 programs. A backup of the previous `node_modules` is kept as `node_modules.prev`.
+The updater waits up to 45 seconds for a live daemon heartbeat before it
+commits. It keeps the previous programs, plists, skill, and lockfiles in
+`.update-prev/`; run `bash "<vault>/connectors/whatsapp/update.sh" --rollback`
+to restore the latest snapshot. If the previous dependency tree is missing, it
+prints the exact `npm ci` command after restoring the previous lockfile.
 For the
 first update from a Mac ZIP, run that ZIP's `update.sh`; for later ZIP updates,
 extract the new package and run the installed updater with
@@ -178,11 +183,18 @@ source is available, it stops before changing the installation and explains
 how to recover.
 
 All 2.11.x and 2.12.x installs have Baileys 6.17.x, which is newer than this
-release's pinned 6.7.24. The updater pauses before changing the installation.
-After reviewing the open session compatibility risk, continue with
-`--allow-baileys-downgrade`; it first makes a private `baileys_auth_backup_*`
-copy. A fresh QR may still be required, so test this transition on a test
-account before recommending it to others.
+release's pinned 6.7.24. On the first update from a registered clone, the
+installed 2.x updater runs: it pulls `main` and runs `npm install`, silently
+downgrading Baileys to 6.7.24 without asking. When the new daemon starts, it
+detects the version change, copies `baileys_auth/` byte for byte to a private
+`baileys_auth_backup_<old-version>_<date>/` directory with mode `0700`, then
+records the loaded version in `baileys_auth/.baileys-version`. The new updater's
+semver guard applies when that updater is run directly, such as from a Mac ZIP
+or with `--source`; it cannot guard the first clone update performed by 2.x.
+The backup protects the old credential bytes, but it cannot guarantee that
+6.7.24 can reuse a 6.17.x session without a QR. Test that transition with a
+test account before recommending it to others. `wa-fix repair` preserves these
+version-transition backups.
 
 ## Windows 10/11 (read-only)
 
