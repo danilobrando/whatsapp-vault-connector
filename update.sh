@@ -1,11 +1,16 @@
 #!/bin/bash
+# wa-updater-protocol: 2
 # Transactional updater for a registered checkout or an extracted Mac package.
 set -Eeuo pipefail
+trap '' PIPE
+SELF_SHA="$(shasum -a 256 < "${BASH_SOURCE[0]}")"
 
 PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
 SOURCE_ARG=""
 ALLOW_BAILEYS_DOWNGRADE=false
 ROLLBACK_MODE=false
+RESTORE_AUTH_BACKUP=""
+RESTORE_AUTH_LATEST=false
 ORIGINAL_ARGS=("$@")
 ORIGINAL_ARG_COUNT=$#
 while [ "$#" -gt 0 ]; do
@@ -15,9 +20,14 @@ while [ "$#" -gt 0 ]; do
       SOURCE_ARG="$2"; shift 2 ;;
     --allow-baileys-downgrade)
       ALLOW_BAILEYS_DOWNGRADE=true; shift ;;
+    --restore-auth)
+      [ "$#" -ge 2 ] || { echo "update: --restore-auth needs a directory" >&2; exit 2; }
+      RESTORE_AUTH_BACKUP="$2"; shift 2 ;;
+    --restore-auth-latest)
+      RESTORE_AUTH_LATEST=true; shift ;;
     --rollback)
       ROLLBACK_MODE=true; shift ;;
-    *) echo "usage: $0 [--source <checkout-or-extracted-package>] [--allow-baileys-downgrade] [--rollback]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--source <checkout-or-extracted-package>] [--allow-baileys-downgrade] [--rollback] [--restore-auth <dir> | --restore-auth-latest]" >&2; exit 2 ;;
   esac
 done
 
@@ -35,10 +45,101 @@ if [ -z "$SCRIPTS_DIR" ] || [ ! -d "$SCRIPTS_DIR" ]; then
   exit 1
 fi
 
-if [ "$ROLLBACK_MODE" = true ]; then
+# A mkdir lock is shared by updates, rollback and credential restoration.
+# exec preserves the PID; only that owner may reuse the lock on re-exec.
+UPDATE_LOCK="$SCRIPTS_DIR/.update-lock"
+if [ "${WA_UPDATE_LOCK_PID:-}" = "$$" ] && [ "$(cat "$UPDATE_LOCK/owner-pid" 2>/dev/null || true)" = "$$" ]; then
+  :
+elif mkdir "$UPDATE_LOCK" 2>/dev/null; then
+  printf '%s\n' "$$" > "$UPDATE_LOCK/owner-pid"
+else
+  echo "update: another update or rollback holds $UPDATE_LOCK" >&2
+  exit 1
+fi
+export WA_UPDATE_LOCK_PID=$$
+release_update_lock() {
+  rm -f "$UPDATE_LOCK/owner-pid"
+  rmdir "$UPDATE_LOCK" 2>/dev/null || true
+}
+trap release_update_lock EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+wait_for_daemon() {
+  local seconds="${WA_UPDATE_HEALTH_SECONDS:-45}" elapsed=0 seen_pid="" current_pid status
+  case "$seconds" in ''|*[!0-9]*) echo "update: WA_UPDATE_HEALTH_SECONDS must be a non-negative integer" >&2; return 2 ;; esac
+  while [ "$elapsed" -le "$seconds" ]; do
+    status=0
+    current_pid="$(python3 - "$SCRIPTS_DIR/.daemon_heartbeat" "${WA_UPDATE_HEARTBEAT_MAX_AGE_SECONDS:-25}" "$seen_pid" <<'PYEOF'
+import json, os, pathlib, sys, time
+p = pathlib.Path(sys.argv[1])
+if sys.argv[3]:
+    try: os.kill(int(sys.argv[3]), 0)
+    except OSError: raise SystemExit(2)
+try:
+    data = json.loads(p.read_text(encoding='utf-8'))
+    if str(data.get('state', '')).upper() in ('LOGGED_OUT', 'LOGGEDOUT'):
+        raise SystemExit(2)
+    pid = int(data['pid'])
+    if pid <= 0: raise ValueError('invalid PID')
+    os.kill(pid, 0)
+    if sys.argv[3] and pid != int(sys.argv[3]): raise SystemExit(2)
+    age = time.time() - p.stat().st_mtime
+    if not 0 <= age <= int(sys.argv[2]): raise SystemExit(1)
+    print(pid)
+except (OSError, ValueError, KeyError, TypeError):
+    raise SystemExit(1)
+PYEOF
+)" || status=$?
+    if [ "$status" = 2 ]; then
+      echo "update: daemon died or reported logged out during the health window" >&2
+      return 1
+    fi
+    if [ "$status" = 0 ]; then seen_pid="$current_pid"; fi
+    if [ "$elapsed" -ge "$seconds" ]; then
+      if [ -n "$seen_pid" ] && [ "$status" = 0 ]; then return 0; fi
+      break
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  echo "update: daemon did not produce a live heartbeat within ${seconds}s" >&2
+  return 1
+}
+
+AUTH_BACKUP="$(python3 - "$SCRIPTS_DIR" <<'PYEOF'
+import pathlib, sys
+items = [p for p in pathlib.Path(sys.argv[1]).glob('baileys_auth_backup_*') if p.is_dir()]
+if items: print(max(items, key=lambda p: p.stat().st_mtime_ns))
+PYEOF
+)"
+if [ "$RESTORE_AUTH_LATEST" = true ]; then
+  [ -z "$RESTORE_AUTH_BACKUP" ] || { echo "update: choose one restore-auth option" >&2; exit 2; }
+  [ -n "$AUTH_BACKUP" ] || { echo "update: no credentials backup found" >&2; exit 1; }
+  RESTORE_AUTH_BACKUP="$AUTH_BACKUP"
+fi
+if [ -n "$RESTORE_AUTH_BACKUP" ]; then
+  [ -d "$RESTORE_AUTH_BACKUP" ] && [ -f "$RESTORE_AUTH_BACKUP/creds.json" ] || {
+    echo "update: invalid credentials backup: $RESTORE_AUTH_BACKUP" >&2; exit 1;
+  }
+  [ -z "$SOURCE_ARG" ] && [ "$ALLOW_BAILEYS_DOWNGRADE" = false ] || {
+    echo "update: restore-auth cannot be combined with update options" >&2; exit 2;
+  }
+fi
+show_auth_backup() {
+  if [ -n "$AUTH_BACKUP" ] && [ -z "$RESTORE_AUTH_BACKUP" ]; then
+    echo "update: credentials backup available at $AUTH_BACKUP"
+    printf 'update: to restore it explicitly, run: bash %q --restore-auth %q\n' "$PKG_DIR/update.sh" "$AUTH_BACKUP"
+  fi
+}
+
+if [ "$ROLLBACK_MODE" = true ] || [ -n "$RESTORE_AUTH_BACKUP" ]; then
   [ -z "$SOURCE_ARG" ] && [ "$ALLOW_BAILEYS_DOWNGRADE" = false ] || {
     echo "update: --rollback cannot be combined with other options" >&2; exit 2;
   }
+  PREV_DIR=""
+  if [ "$ROLLBACK_MODE" = true ]; then
   PREV_ROOT="$SCRIPTS_DIR/.update-prev"
   PREV_DIR="$(python3 - "$PREV_ROOT" <<'PYEOF'
 import pathlib, sys
@@ -49,36 +150,44 @@ if items:
 PYEOF
 )"
   if [ -z "$PREV_DIR" ]; then
+    LEGACY_SOURCE="$(cat "$SCRIPTS_DIR/.connector-source" 2>/dev/null || true)"
+    if [ ! -d "$LEGACY_SOURCE/.git" ] && [ -d "$PKG_DIR/.git" ]; then LEGACY_SOURCE="$PKG_DIR"; fi
+    if [ -d "$LEGACY_SOURCE/.git" ] && [ ! -d "$PREV_ROOT" ]; then
+      python3 - "$LEGACY_SOURCE" "$SCRIPTS_DIR" "$AUTH_BACKUP" "$DAEMON_PLIST" "$WATCHDOG_PLIST" <<'PYEOF'
+import shlex, sys
+clone, scripts, backup, daemon, watchdog = map(shlex.quote, sys.argv[1:])
+print('update: legacy clone: no automatic rollback. Manual recovery only; nothing below is executed.')
+print('If Baileys 6.7.24 rejects the session, scan a new QR, or return manually to v2.12.1:')
+print(f'launchctl unload {daemon}')
+print(f'launchctl unload {watchdog}')
+print(f'git -C {clone} checkout v2.12.1')
+print(f'git -C {clone} archive v2.12.1 scripts | tar -x --strip-components=1 -C {scripts}')
+print(f'cd {scripts} && npm ci --omit=dev  # package-lock.json from v2.12.1')
+if sys.argv[3]:
+    print(f'mv {scripts}/baileys_auth {scripts}/baileys_auth_before_manual_$(date +%Y%m%d%H%M%S)-$$')
+    print(f'cp -Rp {backup} {scripts}/baileys_auth')
+print(f'launchctl load {daemon}')
+print(f'launchctl load {watchdog}')
+print('Do not run the legacy update.sh: it pulls main again. Preserve any local clone changes before checkout.')
+PYEOF
+      exit 0
+    fi
     echo "update: no successful update snapshot found in $PREV_ROOT" >&2
+    show_auth_backup
     exit 1
   fi
-  AUTH_BACKUP="$(python3 - "$SCRIPTS_DIR" <<'PYEOF'
-import pathlib, sys
-root = pathlib.Path(sys.argv[1])
-items = [p for p in root.glob('baileys_auth_backup_*') if p.is_dir()]
-if items:
-    print(max(items, key=lambda p: p.stat().st_mtime_ns))
-PYEOF
-)"
-  RESTORE_AUTH_BACKUP=""
-  if [ -n "$AUTH_BACKUP" ]; then
-    if [ -r /dev/tty ]; then
-      printf 'update: restore credentials from %s? Current baileys_auth/ will be renamed first. [y/N] ' "$AUTH_BACKUP" >/dev/tty
-      IFS= read -r answer </dev/tty || answer=""
-      case "$answer" in y|Y|yes|YES) RESTORE_AUTH_BACKUP="$AUTH_BACKUP" ;; esac
-    else
-      echo "update: a credentials snapshot is available at $AUTH_BACKUP; rerun --rollback in a terminal to choose it."
-    fi
+  [ ! -f "$PREV_DIR/consumed" ] || { echo "update: snapshot already consumed: $PREV_DIR" >&2; exit 1; }
   fi
+  show_auth_backup
   launchctl unload "$DAEMON_PLIST" >/dev/null 2>&1 || true
   launchctl unload "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
   if python3 - "$SCRIPTS_DIR" "$PREV_DIR" "$RESTORE_AUTH_BACKUP" <<'PYEOF'
 import json, os, pathlib, shutil, sys, time
 scripts = pathlib.Path(sys.argv[1])
-snapshot = pathlib.Path(sys.argv[2])
+snapshot = pathlib.Path(sys.argv[2]) if sys.argv[2] else None
 auth_backup = pathlib.Path(sys.argv[3]) if sys.argv[3] else None
-manifest = json.loads((snapshot / 'manifest.json').read_text(encoding='utf-8'))
-work = snapshot / f".rollback-{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
+manifest = json.loads((snapshot / 'manifest.json').read_text(encoding='utf-8')) if snapshot else {'entries': [], 'dependencies': []}
+work = (snapshot or scripts) / f".rollback-{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
 prepared, current = work / 'prepared', work / 'current'
 prepared.mkdir(parents=True)
 current.mkdir()
@@ -96,10 +205,18 @@ def remove_any(p):
     if p.is_dir() and not p.is_symlink(): shutil.rmtree(p)
     else: p.unlink(missing_ok=True)
 
-def swap_dependency(name):
+def dependency_version(tree):
+    pkg = tree / '@whiskeysockets/baileys/package.json'
+    return json.loads(pkg.read_text())['version'] if pkg.is_file() else None
+
+def swap_dependency(dep):
+    name = dep['name']
+    if not dep['moved']: return False
     live = scripts / name
     old = scripts / (name + '.prev')
     if not old.exists(): return False
+    if dependency_version(old) != dep['baileys_version']:
+        raise RuntimeError(f'dependency version mismatch for {old}; refusing rollback')
     new_slot = work / (name.replace('/', '-') + '.new')
     had_live = live.exists() or live.is_symlink()
     if had_live: os.replace(live, new_slot)
@@ -118,8 +235,10 @@ deps = []
 swapped_deps = []
 staged_paths = []
 try:
-    deps.append(('node_modules', swap_dependency('node_modules')))
-    deps.append(('mcp/node_modules', swap_dependency('mcp/node_modules')))
+    if snapshot and 'dependencies' not in manifest:
+        raise RuntimeError('snapshot lacks dependency provenance; manual recovery required')
+    for dep in manifest['dependencies']:
+        deps.append((dep, swap_dependency(dep)))
     for i, entry in enumerate(entries):
         target = pathlib.Path(entry['path'])
         if not target.is_absolute(): raise RuntimeError(f"unsafe rollback path: {target}")
@@ -180,17 +299,21 @@ except Exception as err:
     print(f"update: rollback failed; recovery material remains at {work}: {err}", file=sys.stderr)
     raise SystemExit(1)
 
-print(f"update: restored programs and launch agents from {snapshot}")
-if not deps[0][1]:
-    print(f"update: previous dependency tree is unavailable; run: cd {__import__('shlex').quote(str(scripts))} && npm ci --omit=dev")
-if not deps[1][1]:
-    print(f"update: previous MCP dependency tree is unavailable; run: cd {__import__('shlex').quote(str(scripts / 'mcp'))} && npm ci --omit=dev")
+if snapshot:
+    (snapshot / 'consumed').write_text('restored; do not swap dependencies again\n')
+    print(f'update: restored programs and launch agents from {snapshot}')
+for dep, swapped in deps:
+    if dep['changed'] and not swapped:
+        folder = scripts / pathlib.Path(dep['name']).parent
+        print(f"update: previous dependency tree is unavailable; run: cd {__import__('shlex').quote(str(folder))} && npm ci --omit=dev")
 if auth_backup: print(f"update: credentials restored from {auth_backup}; the prior live directory remains beside it.")
 shutil.rmtree(work, ignore_errors=True)
 PYEOF
   then
+    rm -f "$SCRIPTS_DIR/.daemon_heartbeat"
     launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
     launchctl load "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
+    wait_for_daemon || { echo "update: rollback restored files but daemon health failed; inspect logs before restarting" >&2; exit 1; }
     exit 0
   else
     launchctl load "$DAEMON_PLIST" >/dev/null 2>&1 || true
@@ -205,7 +328,7 @@ root = pathlib.Path(sys.argv[1])
 cutoff = time.time() - 24 * 60 * 60
 for item in root.glob('.update-txn.*'):
     try:
-        if item.is_dir() and item.stat().st_mtime < cutoff:
+        if item.is_dir() and not (item / 'rollback-failed').exists() and item.stat().st_mtime < cutoff:
             shutil.rmtree(item)
     except OSError:
         pass
@@ -219,7 +342,7 @@ if [ -n "$SOURCE_ARG" ]; then
   }
 elif [ -f "$PKG_DIR/scripts/package-lock.json" ] && [ -d "$PKG_DIR/templates" ]; then
   SOURCE_DIR="$PKG_DIR"
-  if [ -n "$REGISTERED_SOURCE" ] && [ "$SOURCE_DIR" = "$REGISTERED_SOURCE" ]; then
+  if { [ -n "$REGISTERED_SOURCE" ] && [ "$SOURCE_DIR" = "$REGISTERED_SOURCE" ]; } || { [ -z "$REGISTERED_SOURCE" ] && [ -d "$PKG_DIR/.git" ]; }; then
     USE_REGISTERED_SOURCE=true
   fi
 elif [ -n "$REGISTERED_SOURCE" ] && [ -d "$REGISTERED_SOURCE" ]; then
@@ -233,14 +356,16 @@ fi
 
 SOURCE_SCRIPTS="$SOURCE_DIR/scripts"
 # A registered checkout follows main. Explicit --source is an exact snapshot.
-if [ "$USE_REGISTERED_SOURCE" = true ] && [ -d "$SOURCE_DIR/.git" ]; then
+if [ "$USE_REGISTERED_SOURCE" = true ] && [ -d "$SOURCE_DIR/.git" ] && [ "${WA_UPDATE_REEXEC:-0}" != 1 ]; then
   git -C "$SOURCE_DIR" pull --ff-only origin main
 fi
 
 # A clone's installed updater is frozen at its install version. Once pull has
 # fetched a newer updater, hand the transaction to that copy exactly once.
-if [ -f "$SOURCE_DIR/update.sh" ] && [ "${WA_UPDATE_REEXEC:-0}" != 1 ] \
-  && ! cmp -s "$SOURCE_DIR/update.sh" "${BASH_SOURCE[0]}"; then
+if ! grep -qx '# wa-updater-protocol: 2' "$SOURCE_DIR/update.sh" 2>/dev/null; then
+  echo "update: source is incomplete; update.sh lacks updater protocol 2" >&2; exit 1
+fi
+if [ "${WA_UPDATE_REEXEC:-0}" != 1 ] && [ "$(shasum -a 256 < "$SOURCE_DIR/update.sh")" != "$SELF_SHA" ]; then
   export WA_UPDATE_REEXEC=1
   if [ "$ORIGINAL_ARG_COUNT" -gt 0 ]; then
     exec bash "$SOURCE_DIR/update.sh" "${ORIGINAL_ARGS[@]}"
@@ -327,11 +452,20 @@ if [ -n "$TARGET_BAILEYS" ] && [ -n "$INSTALLED_BAILEYS" ]; then
       exit 3
     fi
     if [ -d "$SCRIPTS_DIR/baileys_auth" ]; then
-      AUTH_BACKUP="$SCRIPTS_DIR/baileys_auth_backup_$(date +%Y%m%d%H%M%S)-$$"
+      AUTH_BACKUP="$SCRIPTS_DIR/baileys_auth_backup_${INSTALLED_BAILEYS}_$(date +%Y%m%d%H%M%S)-$$"
       mkdir -m 700 "$AUTH_BACKUP"
       chmod 700 "$AUTH_BACKUP"
-      cp -R "$SCRIPTS_DIR/baileys_auth/." "$AUTH_BACKUP/"
-      chmod -R go-rwx "$AUTH_BACKUP"
+      tmutil addexclusion "$AUTH_BACKUP" >/dev/null 2>&1 || true
+      if ! cp -R "$SCRIPTS_DIR/baileys_auth/." "$AUTH_BACKUP/" || ! chmod -R go-rwx "$AUTH_BACKUP"; then
+        rm -rf "$AUTH_BACKUP"
+        echo "update: credential backup failed; removed partial copy" >&2
+        exit 1
+      fi
+      python3 - "$SCRIPTS_DIR" "$INSTALLED_BAILEYS" "$AUTH_BACKUP" <<'PYEOF'
+import pathlib, shutil, sys
+for old in pathlib.Path(sys.argv[1]).glob(f'baileys_auth_backup_{sys.argv[2]}_*'):
+    if old.is_dir() and str(old) != sys.argv[3]: shutil.rmtree(old)
+PYEOF
       echo "update: backed up the existing WhatsApp session to $AUTH_BACKUP (permissions 0700)."
     fi
   fi
@@ -383,7 +517,7 @@ EXISTED="$TXN_DIR/existed"
 mkdir -p "$TXN_DIR/payload" "$TXN_DIR/backup" "$TXN_DIR/trash"
 
 cleanup() {
-  if [ -n "${TXN_DIR:-}" ] && [ -d "$TXN_DIR" ]; then rm -rf "$TXN_DIR"; fi
+  if [ -n "${TXN_DIR:-}" ] && [ -d "$TXN_DIR" ] && [ ! -f "$TXN_DIR/rollback-failed" ]; then rm -rf "$TXN_DIR"; fi
   if [ "${COMMITTED:-false}" != true ] && [ -n "${PREV_PENDING:-}" ] && [ -d "$PREV_PENDING" ]; then
     rm -rf "$PREV_PENDING"
   fi
@@ -445,6 +579,8 @@ rollback() {
   if [ "$failed" = true ]; then
     ROLLBACK_ERRORS=true
     echo "update: failed; rollback was incomplete." >&2
+  elif [ "$UPDATE_STARTED" != true ]; then
+    echo "update: failed before changing live programs; installation unchanged." >&2
   else
     echo "update: failed; restored the previous programs, dependencies and launchd jobs." >&2
   fi
@@ -458,10 +594,12 @@ on_exit() {
     rollback "$status" || true
   fi
   if [ "$ROLLBACK_ERRORS" = true ]; then
+    touch "$TXN_DIR/rollback-failed"
     echo "update: rollback had errors; transaction files were kept at $TXN_DIR" >&2
   else
     cleanup
   fi
+  release_update_lock
   exit "$status"
 }
 trap on_exit EXIT
@@ -565,7 +703,7 @@ atomic_dir() {
 
 ensure_gitignore_entries() {
   local entry
-  for entry in 'node_modules.prev/' 'mcp/node_modules.prev/' '.update-txn.*/' '.update-prev/'; do
+  for entry in 'node_modules.prev/' 'mcp/node_modules.prev/' '.update-txn.*/' '.update-prev/' '.update-lock/'; do
     if ! grep -Fqx "$entry" "$SCRIPTS_DIR/.gitignore" 2>/dev/null; then
       printf '%s\n' "$entry" >> "$SCRIPTS_DIR/.gitignore"
     fi
@@ -661,35 +799,18 @@ rm -f "$SCRIPTS_DIR/.daemon_heartbeat"
 launchctl load "$DAEMON_PLIST"
 launchctl load "$WATCHDOG_PLIST"
 
-HEALTH_SECONDS="${WA_UPDATE_HEALTH_SECONDS:-45}"
-case "$HEALTH_SECONDS" in ''|*[!0-9]*) echo "update: WA_UPDATE_HEALTH_SECONDS must be a non-negative integer" >&2; exit 2 ;; esac
-HEALTH_OK=false
-HEALTH_ELAPSED=0
-while [ "$HEALTH_ELAPSED" -le "$HEALTH_SECONDS" ]; do
-  if python3 - "$SCRIPTS_DIR/.daemon_heartbeat" "${WA_UPDATE_HEARTBEAT_MAX_AGE_SECONDS:-25}" <<'PYEOF'
-import json, os, pathlib, sys, time
-p = pathlib.Path(sys.argv[1])
-try:
-    data = json.loads(p.read_text(encoding='utf-8'))
-    age = time.time() - p.stat().st_mtime
-    pid = int(data['pid'])
-    os.kill(pid, 0)
-    raise SystemExit(0 if 0 <= age <= int(sys.argv[2]) else 1)
-except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-    raise SystemExit(1)
+python3 - "$PREV_PENDING/manifest.json" "$SCRIPTS_DIR" "$MAIN_PREV_MOVED" "$MCP_PREV_MOVED" "$MAIN_NEW_INSTALLED" "$MCP_NEW_INSTALLED" <<'PYEOF'
+import json, pathlib, sys
+out, scripts = map(pathlib.Path, sys.argv[1:3])
+manifest = json.loads(out.read_text())
+manifest['dependencies'] = []
+for name, moved, changed in zip(('node_modules', 'mcp/node_modules'), sys.argv[3:5], sys.argv[5:7]):
+    pkg = scripts / (name + '.prev') / '@whiskeysockets/baileys/package.json'
+    version = json.loads(pkg.read_text())['version'] if moved == 'true' and pkg.is_file() else None
+    manifest['dependencies'].append({'name': name, 'moved': moved == 'true', 'changed': changed == 'true', 'baileys_version': version})
+out.write_text(json.dumps(manifest, indent=2) + '\n')
 PYEOF
-  then
-    HEALTH_OK=true
-    break
-  fi
-  [ "$HEALTH_ELAPSED" -ge "$HEALTH_SECONDS" ] && break
-  sleep 1
-  HEALTH_ELAPSED=$((HEALTH_ELAPSED + 1))
-done
-if [ "$HEALTH_OK" != true ]; then
-  echo "update: daemon did not produce a live heartbeat within ${HEALTH_SECONDS}s; rolling back" >&2
-  exit 1
-fi
+wait_for_daemon || { echo "update: daemon health failed; rolling back" >&2; exit 1; }
 
 mv "$PREV_PENDING" "$SCRIPTS_DIR/.update-prev/$PREV_ID"
 PREV_PENDING=""

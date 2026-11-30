@@ -79,7 +79,7 @@ export function createUpdateFixture({ mcp = 'false', installedBaileysVersion = '
   fs.writeFileSync(path.join(auth, 'nested', 'app-state.json'), 'synthetic-app-state-bytes\n')
   fs.writeFileSync(path.join(auth, 'nested', 'pre-key-1.json'), 'synthetic-pre-key-bytes\n')
 
-  for (const name of ['launchctl', 'npm', 'git', 'sleep', 'cp']) putStub(stubBin, name)
+  for (const name of ['launchctl', 'npm', 'git', 'sleep', 'cp', 'tmutil']) putStub(stubBin, name)
   fs.writeFileSync(log, '')
   const env = {
     ...process.env,
@@ -89,6 +89,8 @@ export function createUpdateFixture({ mcp = 'false', installedBaileysVersion = '
     STUB_NPM_VERSION_LOG: path.join(temp, 'npm-versions.log'),
     STUB_HEARTBEAT_FILE: path.join(scriptsDir, '.daemon_heartbeat'),
     WA_UPDATE_HEALTH_SECONDS: '2',
+    WA_SOCKET_PATH: path.join(temp, 'daemon.sock'),
+    WA_LEGACY_SOCKET_PATH: path.join(temp, 'legacy.sock'),
     WHATSAPP_DAEMON_LABEL: daemonLabel,
     WHATSAPP_WATCHDOG_LABEL: watchdogLabel,
   }
@@ -96,7 +98,7 @@ export function createUpdateFixture({ mcp = 'false', installedBaileysVersion = '
 }
 
 export function assertIsolatedDoubles(fixture) {
-  for (const name of ['launchctl', 'npm', 'git', 'sleep', 'cp']) {
+  for (const name of ['launchctl', 'npm', 'git', 'sleep', 'cp', 'tmutil']) {
     const found = spawnSync('/bin/sh', ['-c', `command -v ${name}`], { env: fixture.env, encoding: 'utf8' })
     if (found.status !== 0 || found.stdout.trim() !== path.join(fixture.stubBin, name)) {
       throw new Error(`isolation preflight: ${name} double missing from PATH; update.sh was not run`)
@@ -106,7 +108,7 @@ export function assertIsolatedDoubles(fixture) {
 
 export function runUpdate(fixture, extra = []) {
   assertIsolatedDoubles(fixture)
-  return spawnSync('/bin/bash', [fixture.installScript, ...extra], { env: fixture.env, encoding: 'utf8', timeout: 20000 })
+  return spawnSync('/bin/bash', [fixture.installScript, ...extra], { env: fixture.env, encoding: 'utf8', input: '', timeout: 30000 })
 }
 
 export function snapshotFiles(root) {

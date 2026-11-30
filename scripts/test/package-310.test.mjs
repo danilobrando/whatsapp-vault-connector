@@ -85,21 +85,26 @@ test('both real ZIPs match the positive inventories, hashes, privacy and repeat-
 })
 
 test('preflight rejects runtime state before either packager can emit an artifact', () => {
-  const state = path.join(ROOT, 'scripts', 'baileys_auth')
-  const messageStore = path.join(ROOT, 'scripts', '.message_store.json')
-  const output = path.join(OUT || '/tmp', 'runtime-state-mutant-output')
+  const mutant = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 's3-0963-runtime-mutant-')))
+  const mutantScripts = path.join(mutant, 'scripts')
+  fs.mkdirSync(mutantScripts)
+  for (const name of ['build-mac.mjs', 'build-win-readonly.mjs', 'check-readonly.mjs', 'lib']) {
+    fs.cpSync(path.join(ROOT, 'scripts', name), path.join(mutantScripts, name), { recursive: true })
+  }
+  const state = path.join(mutantScripts, 'baileys_auth')
+  const messageStore = path.join(mutantScripts, '.message_store.json')
+  const output = path.join(mutant, 'output')
   fs.mkdirSync(state, { recursive: true })
   fs.writeFileSync(path.join(state, 'creds.json'), '{"synthetic":true}\n')
   fs.writeFileSync(messageStore, '{"synthetic":true}\n')
   try {
     for (const builder of ['build-mac.mjs', 'build-win-readonly.mjs']) {
-      const result = exec(process.execPath, [path.join(ROOT, 'scripts', builder), '--out', output])
+      const result = exec(process.execPath, [path.join(mutantScripts, builder), '--out', output])
       assert.notEqual(result.status, 0, `${builder} accepted synthetic auth state`)
       assert.match(result.stderr, /runtime state/i)
     }
   } finally {
-    fs.rmSync(state, { recursive: true, force: true })
-    fs.rmSync(messageStore, { force: true })
+    fs.rmSync(mutant, { recursive: true, force: true })
   }
 })
 

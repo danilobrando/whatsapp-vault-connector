@@ -49,6 +49,7 @@ import pino from 'pino'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
+import { createRequire } from 'node:module'
 
 const { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason, isJidGroup } = resolveBaileys(baileys)
 
@@ -74,6 +75,28 @@ const OUTPUT_DIR = process.env.WA_INBOX_PATH
         : path.join(VAULT_ROOT, '⚙️ Meta', 'whatsapp-inbox'))
 const AUTH_DIR   = path.join(__dir, 'baileys_auth')
 const STORE_FILE = path.join(__dir, 'baileys_store.json')
+
+function loadedBaileysVersion() {
+  let entry
+  try { entry = createRequire(import.meta.url).resolve('@whiskeysockets/baileys') } catch (err) {
+    return 'desconocida'
+  }
+  let dir = path.dirname(entry)
+  for (let i = 0; i < 12; i++) {
+    const manifest = path.join(dir, 'package.json')
+    try {
+      const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'))
+      if (pkg.name === '@whiskeysockets/baileys' && typeof pkg.version === 'string' && pkg.version) return pkg.version
+    } catch {}
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return 'desconocida'
+}
+
+
+const LOADED_BAILEYS_VERSION = loadedBaileysVersion()
 
 const silent = pino({ level: 'silent' })
 
@@ -361,6 +384,11 @@ async function connect() {
     }
 
     if (connection === 'open') {
+      const metadata = path.join(AUTH_DIR, '.baileys-version')
+      const temp = `${metadata}.tmp-${process.pid}`
+      fs.writeFileSync(temp, `${LOADED_BAILEYS_VERSION}\n`, { mode: 0o600 })
+      fs.renameSync(temp, metadata)
+      fs.chmodSync(metadata, 0o600)
       console.log('\nConnected. Receiving history...\n')
       setTimeout(() => {
         if (!historyDone) {

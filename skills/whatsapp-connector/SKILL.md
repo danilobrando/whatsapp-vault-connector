@@ -124,7 +124,7 @@ The first update from a registered 2.11/2.12 clone runs its old updater. After
 `git pull`, it installs the new lockfile with `npm install` and silently lowers
 Baileys from 6.17.x to 6.7.24. When the new daemon starts, it copies the old
 `baileys_auth/` bytes to a private
-`baileys_auth_backup_<previous-version>_<date>/` directory (mode `0700`) before
+`baileys_auth_backup_<previous-version-or-desconocida>_<date>/` directory (mode `0700`) before
 writing the loaded version to `.baileys-version` and opening the socket. The
 backup preserves the old credentials, but does not prove that 6.7.24 can use
 them without a QR. Recommend a test account before this transition. The
@@ -132,7 +132,8 @@ daemon's version backups are kept by `wa-fix repair`.
 
 The new updater's semver guard applies when that updater is run directly from a
 Mac ZIP or with `--source`; it does not protect the first clone update performed
-by 2.x. The updater waits up to 45 seconds for a live daemon heartbeat, and it
+by 2.x. The updater observes the full 45-second heartbeat window, fails on a dead PID
+or `LOGGED_OUT`, accepts `connected=false` without logout, and it
 keeps a successful update's old programs, plists, skill, and lockfiles under
 `.update-prev/`. To return to the latest successful snapshot, run:
 
@@ -140,10 +141,29 @@ keeps a successful update's old programs, plists, skill, and lockfiles under
 bash "$WA/update.sh" --rollback
 ```
 
-Rollback uses `node_modules.prev` if present. Otherwise it prints the exact
-`npm ci` command for the restored lockfile. If a version-transition auth backup
-exists, it asks before restoring it and renames the current `baileys_auth/`
-first.
+Rollback swaps only the dependency trees recorded as moved by that snapshot,
+and only if their Baileys versions match. The snapshot is consumed once and
+cannot be reused. Rollback checks the daemon for the same health window; if a
+required tree is missing it prints the exact `npm ci` command for the restored
+lockfile, and health may fail until dependencies are restored.
+
+There is no terminal prompt. Without a flag, rollback reports the backup and
+exact restoration command. **Ask the user in chat before passing
+`--restore-auth <directory>` or `--restore-auth-latest`.** The flags can run
+with rollback or separately with the new updater; they rename and preserve
+the current `baileys_auth/` before copying the backup.
+
+The first legacy 2.11/2.12 clone update has no snapshot and no automatic
+rollback to 2.12. If 6.7.24 rejects the session, scan a new QR to stay on 6.7.24,
+or return manually to 2.12 using the backup. The new updater's `--rollback`
+prints the manual guide without executing it: stop jobs,
+`git -C <clone> checkout v2.12.1`, extract that tag's scripts and lock,
+`npm ci --omit=dev` in the installed scripts directory, rename current
+credentials, copy the backup and restart jobs. Do not run the old updater:
+it pulls `main` again. Explain the guide and ask in chat before restoring
+credentials. Without `.baileys-version`, 2.12 backups are labeled `desconocida`.
+The daemon keeps the newest backup per origin version and requests Time
+Machine exclusion; pairing records the loaded Baileys version.
 
 ## Language
 

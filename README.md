@@ -168,12 +168,23 @@ bash "<vault>/connectors/whatsapp/update.sh"
 It uses the checkout registered at install, preserves your settings and MCP
 choice, and prepares `npm ci` from the lockfiles before replacing the running
 programs. A backup of the previous `node_modules` is kept as `node_modules.prev`.
-The updater waits up to 45 seconds for a live daemon heartbeat before it
-commits. It keeps the previous programs, plists, skill, and lockfiles in
-`.update-prev/`; run `bash "<vault>/connectors/whatsapp/update.sh" --rollback`
-to restore the latest snapshot. If the previous dependency tree is missing, it
-prints the exact `npm ci` command after restoring the previous lockfile.
-For the
+The updater observes the daemon for the full 45-second health window
+(`WA_UPDATE_HEALTH_SECONDS` can change it). A dead PID or logged-out state
+fails the update; `connected=false` by itself is accepted while offline.
+It keeps previous programs, plists, skill, and lockfiles in `.update-prev/`;
+run `bash "<vault>/connectors/whatsapp/update.sh" --rollback` to restore the
+latest snapshot once. Its manifest records which dependency trees it moved
+and their Baileys versions; rollback swaps only matching trees from that
+update, marks the snapshot consumed, and checks the daemon for the same window.
+If a required previous tree is missing, it prints the exact `npm ci` command
+for the restored lockfile; daemon health may fail until that command is run.
+Update and rollback share a lock.
+
+Rollback never prompts on a terminal. It reports any credential backup and
+the exact restoration command. After confirmation in chat, use
+`--restore-auth <directory>` or `--restore-auth-latest`, either with
+`--rollback` or separately using the new updater. Restoration renames the
+current `baileys_auth/` and preserves it. For the
 first update from a Mac ZIP, run that ZIP's `update.sh`; for later ZIP updates,
 extract the new package and run the installed updater with
 `--source "/path/to/extracted/package"`. A one-off `--source` does not replace an
@@ -187,14 +198,27 @@ release's pinned 6.7.24. On the first update from a registered clone, the
 installed 2.x updater runs: it pulls `main` and runs `npm install`, silently
 downgrading Baileys to 6.7.24 without asking. When the new daemon starts, it
 detects the version change, copies `baileys_auth/` byte for byte to a private
-`baileys_auth_backup_<old-version>_<date>/` directory with mode `0700`, then
+`baileys_auth_backup_<old-version-or-desconocida>_<date>/` directory with mode `0700`, then
 records the loaded version in `baileys_auth/.baileys-version`. The new updater's
 semver guard applies when that updater is run directly, such as from a Mac ZIP
 or with `--source`; it cannot guard the first clone update performed by 2.x.
 The backup protects the old credential bytes, but it cannot guarantee that
 6.7.24 can reuse a 6.17.x session without a QR. Test that transition with a
 test account before recommending it to others. `wa-fix repair` preserves these
-version-transition backups.
+version-transition backups. The daemon retains the newest backup per origin
+version and asks Time Machine to exclude it when `tmutil` is available. Pairing
+writes `.baileys-version`; 2.12 credentials without that metadata are labeled
+`desconocida`.
+
+The first legacy clone update creates no `.update-prev/`, so **there is no
+automatic rollback to 2.12**. If 6.7.24 rejects the session, a new QR is needed
+to continue on 6.7.24. The backup can instead be used to return manually to
+2.12. Run the new updater's `--rollback` to print the guided commands without
+executing them: stop the jobs, `git -C <clone> checkout v2.12.1`, extract that
+tag's tracked scripts (including its package and lock), run `npm ci --omit=dev`
+in the installed scripts directory, rename the current credentials, copy the
+backup and restart the jobs. Do not run the old updater during recovery: it
+pulls `main` again.
 
 ## Windows 10/11 (read-only)
 

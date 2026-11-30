@@ -58,6 +58,7 @@ import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import net from 'net'
+import { spawnSync } from 'node:child_process'
 import { createRequire } from 'module'
 import { fileURLToPath } from 'url'
 
@@ -102,14 +103,14 @@ const AUDIT_MAX_BYTES = Number(process.env.WA_AUDIT_MAX_BYTES || 5 * 1024 * 1024
 const AUDIT_RETENTION_DAYS = Number(process.env.WA_AUDIT_RETENTION_DAYS || 90)
 const RUN_DIR = path.join(__dir, '.run')
 const SOCKET_PATH = process.env.WA_SOCKET_PATH || path.join(RUN_DIR, 'daemon.sock')
-const LEGACY_SOCKET_PATH = '/tmp/whatsapp-daemon.sock'
+const LEGACY_SOCKET_PATH = process.env.WA_LEGACY_SOCKET_PATH || '/tmp/whatsapp-daemon.sock'
 const MSGSTORE_FILE = path.join(__dir, '.message_store.json')
 const HEARTBEAT_FILE = path.join(__dir, '.daemon_heartbeat')
 
 function loadedBaileysVersion() {
   let entry
   try { entry = createRequire(import.meta.url).resolve('@whiskeysockets/baileys') } catch (err) {
-    throw new Error(`Cannot resolve loaded Baileys package: ${err.message}`)
+    return 'desconocida'
   }
   let dir = path.dirname(entry)
   for (let i = 0; i < 12; i++) {
@@ -122,25 +123,32 @@ function loadedBaileysVersion() {
     if (parent === dir) break
     dir = parent
   }
-  throw new Error('Cannot read the version of loaded @whiskeysockets/baileys')
+  return 'desconocida'
 }
 
 const LOADED_BAILEYS_VERSION = loadedBaileysVersion()
 
 function snapshotAuthDirectory(destination) {
   fs.mkdirSync(destination, { recursive: false, mode: 0o700 })
-  for (const entry of fs.readdirSync(AUTH_DIR, { withFileTypes: true })) {
-    fs.cpSync(path.join(AUTH_DIR, entry.name), path.join(destination, entry.name), { recursive: true, errorOnExist: true })
-  }
-  const protectModes = (dir) => {
-    fs.chmodSync(dir, 0o700)
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const item = path.join(dir, entry.name)
-      if (entry.isDirectory()) protectModes(item)
-      else if (!entry.isSymbolicLink()) fs.chmodSync(item, 0o600)
+  try {
+    // Exclude before copying credentials; tmutil is optional on non-Mac hosts.
+    spawnSync('tmutil', ['addexclusion', destination], { stdio: 'ignore', timeout: 5000 })
+    for (const entry of fs.readdirSync(AUTH_DIR, { withFileTypes: true })) {
+      fs.cpSync(path.join(AUTH_DIR, entry.name), path.join(destination, entry.name), { recursive: true, errorOnExist: true })
     }
+    const protectModes = (dir) => {
+      fs.chmodSync(dir, 0o700)
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const item = path.join(dir, entry.name)
+        if (entry.isDirectory()) protectModes(item)
+        else if (!entry.isSymbolicLink()) fs.chmodSync(item, 0o600)
+      }
+    }
+    protectModes(destination)
+  } catch (err) {
+    fs.rmSync(destination, { recursive: true, force: true })
+    throw err
   }
-  protectModes(destination)
 }
 
 function ensureAuthVersionBackup() {
@@ -153,6 +161,13 @@ function ensureAuthVersionBackup() {
     const stamp = new Date().toISOString().replace(/\D/g, '')
     const backup = path.join(__dir, `baileys_auth_backup_${previousLabel}_${stamp}`)
     snapshotAuthDirectory(backup)
+    // Prune only after a complete copy; retain the latest for every origin.
+    for (const entry of fs.readdirSync(__dir, { withFileTypes: true })) {
+      const old = path.join(__dir, entry.name)
+      if (entry.isDirectory() && entry.name.startsWith(`baileys_auth_backup_${previousLabel}_`) && old !== backup) {
+        fs.rmSync(old, { recursive: true, force: true })
+      }
+    }
     logger.warn({ backup, previousVersion: previousLabel, loadedVersion: LOADED_BAILEYS_VERSION }, 'Backed up WhatsApp credentials before Baileys version change')
   }
   if (!metadataExists || previous !== LOADED_BAILEYS_VERSION) {
@@ -1380,6 +1395,8 @@ async function _connect() {
       _recomputeDaemonState('connection.close')
       const code = lastDisconnect?.error?.output?.statusCode
       if (code === DisconnectReason.loggedOut) {
+        daemonState = 'LOGGED_OUT'
+        fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify({ pid: process.pid, connected: false, state: daemonState }))
         logger.fatal('Logged out by WhatsApp. Re-authenticate with sync.mjs.')
         releaseLock()
         process.exit(2)
