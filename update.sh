@@ -112,7 +112,7 @@ def shared_class(path, scripts):
     if not os.path.isfile(path): return "free"
     try: text = open(path, encoding="utf-8", errors="replace").read()
     except OSError: return "unknown"
-    lines = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    lines = "\n".join(re.sub(r"\s+#.*$", "", l) for l in text.splitlines() if not l.lstrip().startswith("#"))
     for pat in (r'"'"'^SCRIPTS_DIR="([^"]+)"'"'"', r'"'"'^cd "([^"]+)" && exec node'"'"', r'"'"'python3 "([^"]+)/wa-fix\.py"'"'"'):
         m = re.search(pat, lines, re.M)
         if not m: continue
@@ -122,7 +122,7 @@ def shared_class(path, scripts):
         try: return "own" if os.path.samefile(owner, scripts) else "foreign"
         except OSError: return "unknown"
     s = str(scripts).rstrip("/")
-    if re.search(re.escape(s) + r"(?=[/\"'"'"' \t]|$)", lines, re.M): return "own-edited"
+    if re.search(r"(?:^|[\s\"'"'"'=])" + re.escape(s) + r"(?=[/\"'"'"']|$)", lines, re.M): return "own-edited"
     return "unknown"
 
 print(shared_class(sys.argv[1], sys.argv[2]))
@@ -152,7 +152,7 @@ global_foreign_advice() {
   if [ "$(global_class "$f" "$SCRIPTS_DIR")" = foreign ] && [ -n "$owner" ]; then
     printf '%s belongs to the install at %s; not replacing it. If that install is no longer used, delete the file and run again.' "$f" "$owner"
   else
-    printf 'cannot tell which install %s belongs to (edited by hand?); not replacing it. Move or delete it, then run again.' "$f"
+    printf 'cannot tell which install %s belongs to (edited by hand?); not replacing it. If it is this install'"'"'s, move it aside and run again; if another install on this Mac uses it, leave it in place.' "$f"
   fi
 }
 # Copy a hand-edited file of this install before regenerating it. Fails (and
@@ -185,6 +185,23 @@ shared_skip_reason() {
     foreign|unknown) global_foreign_advice "$1" ;;
     *) printf 'not creating %s: %s' "$1" "$(global_foreign_advice "$SHARED_BLOCKER")" ;;
   esac
+}
+# Last line when MCP is on but the launcher was not renewed. It never tells
+# the person to delete a launcher that another install uses: doing so would
+# break that install's WhatsApp tools and hand them to this account.
+mcp_final_note() {
+  local who blocker="$MCP_LAUNCHER" cls="$LAUNCHER_CLASS"
+  if [ "$LAUNCHER_BACKUP_FAILED" = true ]; then
+    printf 'WARNING: WhatsApp MCP tools for this install still use the old launcher %s: its copy %s.bak could not be written. Make %s.bak writable (or remove that copy) and run the update again.' "$MCP_LAUNCHER" "$MCP_LAUNCHER" "$MCP_LAUNCHER"
+    return
+  fi
+  case "$cls" in foreign|unknown) ;; *) blocker="$SHARED_BLOCKER"; cls="$(global_class "$blocker" "$SCRIPTS_DIR")" ;; esac
+  if [ "$cls" = unknown ]; then
+    printf 'WARNING: WhatsApp MCP tools for this install may not work: %s was edited by hand and does not say which install uses it. If it belongs to this install, move it aside and run the update again. If another install on this Mac uses it, leave it in place: this install then has no MCP tools.' "$blocker"
+  else
+    who="$(global_owner_dir "$blocker")"
+    printf 'NOTE: this install has no WhatsApp MCP tools. %s belongs to the install at %s and stays with it; do not delete it while that install is in use. A second account on the same Mac cannot have its own MCP tools until per-instance names exist; its daemon, watchdog and vault work normally.' "$blocker" "${who:-another folder}"
+  fi
 }
 shared_plan
 
@@ -263,7 +280,7 @@ def shared_class(path, scripts):
     if not os.path.isfile(path): return "free"
     try: text = open(path, encoding="utf-8", errors="replace").read()
     except OSError: return "unknown"
-    lines = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    lines = "\n".join(re.sub(r"\s+#.*$", "", l) for l in text.splitlines() if not l.lstrip().startswith("#"))
     for pat in (r'^SCRIPTS_DIR="([^"]+)"', r'^cd "([^"]+)" && exec node', r'python3 "([^"]+)/wa-fix\.py"'):
         m = re.search(pat, lines, re.M)
         if not m: continue
@@ -273,7 +290,7 @@ def shared_class(path, scripts):
         try: return "own" if os.path.samefile(owner, scripts) else "foreign"
         except OSError: return "unknown"
     s = str(scripts).rstrip("/")
-    if re.search(re.escape(s) + r"(?=[/\"' \t]|$)", lines, re.M): return "own-edited"
+    if re.search(r"(?:^|[\s\"'=])" + re.escape(s) + r"(?=[/\"']|$)", lines, re.M): return "own-edited"
     return "unknown"
 def shared_not_ours(target, scripts):
     """A shared ~/.claude file this install must not restore or remove NOW."""
@@ -548,7 +565,7 @@ def shared_class(path, scripts):
     if not os.path.isfile(path): return "free"
     try: text = open(path, encoding="utf-8", errors="replace").read()
     except OSError: return "unknown"
-    lines = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    lines = "\n".join(re.sub(r"\s+#.*$", "", l) for l in text.splitlines() if not l.lstrip().startswith("#"))
     for pat in (r'^SCRIPTS_DIR="([^"]+)"', r'^cd "([^"]+)" && exec node', r'python3 "([^"]+)/wa-fix\.py"'):
         m = re.search(pat, lines, re.M)
         if not m: continue
@@ -558,7 +575,7 @@ def shared_class(path, scripts):
         try: return "own" if os.path.samefile(owner, scripts) else "foreign"
         except OSError: return "unknown"
     s = str(scripts).rstrip("/")
-    if re.search(re.escape(s) + r"(?=[/\"' \t]|$)", lines, re.M): return "own-edited"
+    if re.search(r"(?:^|[\s\"'=])" + re.escape(s) + r"(?=[/\"']|$)", lines, re.M): return "own-edited"
     return "unknown"
 def shared_not_ours(target, scripts):
     """A shared ~/.claude file this install must not restore or remove NOW."""
@@ -1202,10 +1219,11 @@ atomic_copy "$TXN_DIR/daemon.plist" "$DAEMON_PLIST"
 atomic_copy "$TXN_DIR/watchdog.plist" "$WATCHDOG_PLIST"
 
 shared_plan # again: another install may have written them during npm ci
-MCP_LAUNCHER_STALE=""
+MCP_FINAL_NOTE=""
+LAUNCHER_BACKUP_FAILED=false
 if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_WRITE" = true ] && ! global_backup_if_edited "$MCP_LAUNCHER"; then
   echo "update: could not back up $MCP_LAUNCHER; leaving it as it is." >&2
-  LAUNCHER_WRITE=false
+  LAUNCHER_WRITE=false; LAUNCHER_BACKUP_FAILED=true
 fi
 if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_WRITE" = true ]; then
   mkdir -p "$HOME/.claude"
@@ -1214,7 +1232,7 @@ if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_WRITE" = true ]; then
   atomic_copy "$TXN_DIR/whatsapp-mcp.sh" "$HOME/.claude/whatsapp-mcp.sh"
 elif [ "$MCP_ENABLED" = true ]; then
   echo "update: $(shared_skip_reason "$MCP_LAUNCHER" "$LAUNCHER_CLASS")" >&2
-  MCP_LAUNCHER_STALE="$MCP_LAUNCHER"
+  MCP_FINAL_NOTE="$(mcp_final_note)"
 fi
 
 PLUGIN_SKILL=""
@@ -1267,8 +1285,8 @@ PREV_PENDING=""
 
 COMMITTED=true
 echo "update: complete from $SOURCE_DIR; MCP=$MCP_ENABLED; authentication directory preserved; rollback snapshot .update-prev/$PREV_ID"
-if [ -n "${MCP_LAUNCHER_STALE:-}" ]; then
-  # Said last and plainly: the update itself worked, but Claude Code's
-  # WhatsApp tools for this install will not load from the old launcher.
-  echo "update: WARNING: WhatsApp MCP tools for this install will not work until you move or delete $MCP_LAUNCHER_STALE and run the update again." >&2
+if [ -n "${MCP_FINAL_NOTE:-}" ]; then
+  # Said last and plainly: the update itself worked, but this install's
+  # WhatsApp tools in Claude Code did not get a fresh launcher.
+  echo "update: $MCP_FINAL_NOTE" >&2
 fi

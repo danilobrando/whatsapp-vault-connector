@@ -413,3 +413,46 @@ La revisión de `ea8a4c7` dio «lista con cambios», sin P1. El P2: con el crite
 **Suites:** Mac 135/135 y Windows 25/25. ZIP Mac `94f5f0dd…eda3`; el de Windows no cambia.
 
 **En la Mac**, con una comprobación que solo lee: el lanzador y la skill de Danny dan `own` para su carpeta y `foreign` para Soporte. Nada en vivo. Huellas iguales y daemon 5048.
+
+## Ronda 14: el P2 de la revisión de R13, 30-nov
+
+La revisión de `beb3ea3` dio «lista con cambios», sin P1. El P2: la última línea pedía mover o borrar el lanzador aunque fuera de otra instalación. Quien la siguiera dejaba a la otra cuenta sin MCP, y en la siguiente actualización se lo llevaba esta.
+
+**Corrección.** La última línea depende de quién es el dueño:
+
+| Caso | Última línea |
+|---|---|
+| Lanzador de otra instalación, o lanzador ausente frenado por la skill de otra | «NOTE: this install has no WhatsApp MCP tools.» Nombra el archivo que frena y la instalación dueña, y pide no borrarlo mientras se use. Una segunda cuenta no tendrá MCP propio hasta que existan nombres por instancia; su daemon, su watchdog y su vault funcionan. |
+| Lanzador editado a mano sin dueño legible | «may not work». Si es de esta instalación, apartarlo y repetir; si lo usa otra instalación de esta Mac, dejarlo. |
+| Lanzador propio editado cuyo `.bak` no se pudo escribir | Sigue el lanzador viejo; hacer escribible el `.bak` y repetir. |
+
+El consejo intermedio para un archivo sin dueño legible dice lo mismo, condicionado, en `install.sh` y en `update.sh`.
+
+**P3 cerrados:**
+- P3-1:
+  - `wa-fix` y el watchdog solo miran procesos del propio usuario (`pgrep -u`).
+  - Un `daemon.mjs` cuya carpeta ya no existe cuenta como ajeno; la ruta escapada con `\x` se excluye.
+  - Uno que terminó entre `ps` y `lsof`, o de otro usuario, también es ajeno.
+  - Por eso las dos aserciones de R8 vuelven a exigir FAIL estricto: dos corridas completas en verde.
+- P3-2: «menciona mi carpeta» exige límite delante (inicio, espacio, comilla o `=`) y detrás (`/`, comilla o fin de línea), sin espacio. Además quita la cola `# …` de cada línea. Las cuatro copias se cambiaron igual.
+- P3-3: el candado común queda para 3.1.1.
+
+**Pruebas nuevas, aisladas:**
+- segunda instalación con MCP frente al lanzador ajeno y frente a la skill ajena sola: la última línea es la NOTE, nombra el archivo correcto, nunca dice «move or delete» ni «move it aside», y los archivos quedan byte a byte;
+- daemon de una carpeta borrada;
+- tres formas nuevas de falso propio.
+- Se ajustaron los textos de R11 y R12.
+- La prueba de la carpeta borrada sobrevivía a su mutante, porque `node` aún no había cargado `daemon.mjs` cuando se borraba la carpeta y el proceso moría. Ahora espera y confirma que siga vivo.
+
+**Mutantes, todos en rojo:**
+- última línea siempre con el texto viejo;
+- NOTE que pide borrar;
+- sin resolver el archivo que frena;
+- sin la rama del `.bak`;
+- carpeta borrada tomada como «desconocida», en `wa-fix` y en el watchdog;
+- sin límite delante;
+- sin quitar los comentarios al final.
+
+**Sin prueba propia:** `pgrep -u` (haría falta otro usuario) y «terminó entre `ps` y `lsof`» (carrera).
+
+**Suites:** Mac 137/137 dos veces y Windows 25/25. ZIP Mac `fbdf0670…97e2`; el de Windows no cambia. El lanzador y la skill de Danny dan `own` para su carpeta y `foreign` para Soporte. Nada en vivo. Huellas iguales y daemon 5048.

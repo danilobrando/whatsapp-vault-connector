@@ -288,8 +288,18 @@ def _daemon_identity(pid: int) -> str:
     cwd = _pid_cwd(pid)
     if cwd is not None and os.path.exists(cwd):
         return OURS if _same_path(cwd, SCRIPT_DIR) else NOT_OURS
+    if cwd is not None and "\\x" not in cwd:
+        # A readable cwd that no longer exists: that install's folder is gone,
+        # and this install's folder exists (this file runs from it).
+        return NOT_OURS
     if DAEMON_LABEL_VERIFIED and _launchd_pid() == pid:
         return OURS
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return NOT_OURS  # it exited between ps and lsof
+    except PermissionError:
+        return NOT_OURS  # another user's process
     return UNKNOWN_OWNER
 
 
@@ -329,7 +339,9 @@ def _daemon_scan() -> tuple[int | None, list[int]]:
     if lp is not None:
         candidates.append(lp)
     try:
-        out = subprocess.run(["pgrep", "-f", "daemon.mjs"],
+        # Only this user's processes: lsof cannot read another user's cwd,
+        # and another user's daemon is never this install's.
+        out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "daemon.mjs"],
                              capture_output=True, text=True, timeout=5)
         if out.returncode == 0:
             candidates += [int(x) for x in out.stdout.split()]

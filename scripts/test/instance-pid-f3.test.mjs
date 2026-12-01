@@ -106,11 +106,10 @@ function pyEval(dir, e, expr, wafix = path.join(dir, 'wa-fix.py')) {
 
 const daemonPid = (dir, e, wafix) => pyEval(dir, e, 'wa._daemon_pid()', wafix)
 
-// "Not running here": FAIL, or WARN when a daemon.mjs of ANOTHER test running
-// in parallel exits mid-check (its cwd vanishes, so its owner is unknown).
-// Either way nothing is restarted; R8 P2-1 pins the WARN path exactly.
+// "Not running here" is a hard FAIL. (R13 relaxed this for daemons of parallel
+// tests exiting mid-check; R14 classifies those as not ours, so it is strict again.)
 function assertNoOwnDaemon(check) {
-  assert.ok(check.status === 'FAIL' || (check.status === 'WARN' && /Could not tell whether/.test(check.detail)), `${check.status}: ${check.detail}`)
+  assert.equal(check.status, 'FAIL', check.detail)
 }
 
 function doctor(dir, e) {
@@ -659,7 +658,7 @@ for (const [name, form] of Object.entries(HAND_EDITED)) {
       const before = sharedBytes(files)
       const r = runUpdate(f, ['--source', f.source])
       assert.equal(r.status, 0, r.stdout + r.stderr)
-      assert.match(r.stderr, /cannot tell which install .*whatsapp-mcp\.sh belongs to.*Move or delete it/)
+      assert.match(r.stderr, /cannot tell which install .*whatsapp-mcp\.sh belongs to.*If it is this install's, move it aside.*leave it in place/)
       assert.deepEqual(sharedBytes(files), before)
     } finally {
       cleanupFixture(f)
@@ -896,7 +895,7 @@ test('R12 P2-1: an own launcher edited with $HOME keeps MCP on and ends with a p
     assert.equal(fs.readFileSync(path.join(f.scriptsDir, '.mcp-enabled'), 'utf8'), 'true\n')
     assert.equal(fs.readFileSync(launcher, 'utf8'), edited)
     const lines = r.stderr.trim().split('\n')
-    assert.match(lines[lines.length - 1], /WARNING: WhatsApp MCP tools for this install will not work until you move or delete .*whatsapp-mcp\.sh/)
+    assert.match(lines[lines.length - 1], /WARNING: WhatsApp MCP tools for this install may not work: .*whatsapp-mcp\.sh was edited by hand.*If another install on this Mac uses it, leave it in place/)
   } finally {
     cleanupFixture(f)
   }
@@ -927,6 +926,10 @@ test('R12 P3-2: a path only in a comment, or as the prefix of another folder, is
   for (const make of [
     (dir) => `#!/bin/bash\n# was: ${dir}\ncd "$HOME/elsewhere"\nexec node mcp-server.mjs\n`,
     (dir) => `#!/bin/bash\ncd "${dir}-soporte"\nexec node mcp-server.mjs\n`,
+    // R13 P3-2: a longer path ending in mine, a folder with a space, a trailing comment.
+    (dir) => `#!/bin/bash\ncd "/Volumes/backup${dir}"\nexec node mcp-server.mjs\n`,
+    (dir) => `#!/bin/bash\ncd "${dir} viejo"\nexec node mcp-server.mjs\n`,
+    (dir) => `#!/bin/bash\ncd "$HOME/elsewhere" && exec node mcp-server.mjs # moved from ${dir}\n`,
   ]) {
     const f = createUpdateFixture({ mcp: 'true' })
     try {
@@ -957,6 +960,8 @@ test('R12 P3-4: an own hand-edited launcher is not regenerated when its .bak can
     assert.equal(r.status, 0, r.stdout + r.stderr)
     assert.match(r.stderr, /could not back up/)
     assert.equal(fs.readFileSync(launcher, 'utf8'), edited)
+    const lines = r.stderr.trim().split('\n')
+    assert.match(lines[lines.length - 1], /still use the old launcher .*\.bak could not be written/)
   } finally {
     cleanupFixture(f)
   }
@@ -1018,5 +1023,54 @@ test('R12 P2-1: install.sh renews its own launcher and registers MCP even with a
     assert.equal(fs.readFileSync(skill, 'utf8'), editedSkill)
   } finally {
     cleanupFixture(f)
+  }
+})
+
+// ── R13: the last line never tells a second install to delete the first's launcher
+test('R13 P2-1: a second install with MCP on is told it has no MCP tools, never to delete the other launcher', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  for (const keep of ['launcher', 'skill']) {
+    const f = createUpdateFixture({ mcp: 'true' })
+    try {
+      const files = personalShared(f, '3.x')
+      if (keep === 'skill') { fs.rmSync(files.launcher); delete files.launcher } // blocked by the skill only
+      const before = sharedBytes(files)
+      const r = runUpdate(f, ['--source', f.source])
+      assert.equal(r.status, 0, r.stdout + r.stderr)
+      const lines = r.stderr.trim().split('\n')
+      const last = lines[lines.length - 1]
+      assert.match(last, /NOTE: this install has no WhatsApp MCP tools\. .*belongs to the install at .*personal vault.*do not delete it while that install is in use/, keep)
+      assert.match(last, keep === 'skill' ? /whatsapp-recovery\/SKILL\.md belongs/ : /whatsapp-mcp\.sh belongs/)
+      assert.doesNotMatch(r.stderr, /move or delete|move it aside/, keep)
+      assert.deepEqual(sharedBytes(files), before)
+    } finally {
+      cleanupFixture(f)
+    }
+  }
+})
+
+test('R13 P3-1: a daemon.mjs whose folder was removed is not "maybe mine": the own daemon is reported down', async () => {
+  const fx = fixture()
+  const soporte = makeInstall(fx, 'soporte')
+  const gone = makeInstall(fx, 'removed')
+  writePlists(fx, SOPORTE_LABEL, soporte)
+  const gp = startDaemon(gone)
+  try {
+    await waitAlive(gp.pid)
+    await new Promise((resolve) => setTimeout(resolve, 500)) // let node finish loading daemon.mjs
+    fs.rmSync(path.join(fx.root, 'removed'), { recursive: true, force: true })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const still = spawnSync('ps', ['-p', String(gp.pid), '-o', 'stat='], { encoding: 'utf8' }).stdout.trim()
+    assert.ok(still && !still.startsWith('Z'), 'the removed install\'s daemon must still be running for this test')
+    const e = env(fx)
+    const [pid, unknown] = JSON.parse(pyEval(soporte, e, '__import__("json").dumps(wa._daemon_scan())'))
+    assert.equal(pid, null)
+    assert.ok(!unknown.includes(gp.pid), `removed install's daemon counted as unknown: ${unknown}`)
+    const w = watchdog(soporte, e)
+    assert.equal(w.pid, '')
+    assert.ok(!w.unknown.split(' ').includes(String(gp.pid)), w.unknown)
+    assert.equal(doctor(soporte, e)['daemon-process'].status, 'FAIL')
+  } finally {
+    cleanup(fx, [gp])
   }
 })

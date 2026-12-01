@@ -175,7 +175,7 @@ def shared_class(path, scripts):
     if not os.path.isfile(path): return "free"
     try: text = open(path, encoding="utf-8", errors="replace").read()
     except OSError: return "unknown"
-    lines = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    lines = "\n".join(re.sub(r"\s+#.*$", "", l) for l in text.splitlines() if not l.lstrip().startswith("#"))
     for pat in (r'"'"'^SCRIPTS_DIR="([^"]+)"'"'"', r'"'"'^cd "([^"]+)" && exec node'"'"', r'"'"'python3 "([^"]+)/wa-fix\.py"'"'"'):
         m = re.search(pat, lines, re.M)
         if not m: continue
@@ -185,7 +185,7 @@ def shared_class(path, scripts):
         try: return "own" if os.path.samefile(owner, scripts) else "foreign"
         except OSError: return "unknown"
     s = str(scripts).rstrip("/")
-    if re.search(re.escape(s) + r"(?=[/\"'"'"' \t]|$)", lines, re.M): return "own-edited"
+    if re.search(r"(?:^|[\s\"'"'"'=])" + re.escape(s) + r"(?=[/\"'"'"']|$)", lines, re.M): return "own-edited"
     return "unknown"
 
 print(shared_class(sys.argv[1], sys.argv[2]))
@@ -215,7 +215,7 @@ global_foreign_advice() {
   if [ "$(global_class "$f" "$SCRIPTS_DIR")" = foreign ] && [ -n "$owner" ]; then
     printf '%s belongs to the install at %s; not replacing it. If that install is no longer used, delete the file and run again.' "$f" "$owner"
   else
-    printf 'cannot tell which install %s belongs to (edited by hand?); not replacing it. Move or delete it, then run again.' "$f"
+    printf 'cannot tell which install %s belongs to (edited by hand?); not replacing it. If it is this install'"'"'s, move it aside and run again; if another install on this Mac uses it, leave it in place.' "$f"
   fi
 }
 # Copy a hand-edited file of this install before regenerating it. Fails (and
