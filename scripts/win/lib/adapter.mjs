@@ -121,6 +121,49 @@ async function mapMessage(sock, msg, contacts, senderName, baileys) {
 
 // ── Adapter ──────────────────────────────────────────────────────────────────
 
+// >>> wa-web-version (identical in daemon.mjs, sync.mjs and win/lib/adapter.mjs; scripts/test/wa-web-version.test.mjs runs all three)
+// WhatsApp refuses a socket that announces an outdated web version: on
+// 2026-11-30 at 19:14 every install got code 405 on each reconnect because the
+// version Baileys publishes on GitHub had fallen behind web.whatsapp.com.
+// Order: WA_WEB_VERSION (manual override), then the revision web.whatsapp.com
+// serves now (bounded by WA_WEB_VERSION_TIMEOUT_MS, default 5 s), then Baileys.
+async function resolveWaWebVersion({ env = process.env, fetchImpl = globalThis.fetch, fetchLatest } = {}) {
+  let note = ''
+  const manual = String(env.WA_WEB_VERSION || '').trim()
+  if (manual) {
+    const parts = manual.split(/[.,]/).map((p) => Number(p.trim()))
+    if (parts.length === 3 && parts.every((n) => Number.isSafeInteger(n) && n >= 0)) {
+      return { version: parts, source: 'WA_WEB_VERSION' }
+    }
+    note = `WA_WEB_VERSION ignored (expected three numbers like 2.3000.<revision>): ${manual}`
+  }
+  const limit = Number(env.WA_WEB_VERSION_TIMEOUT_MS) > 0 ? Number(env.WA_WEB_VERSION_TIMEOUT_MS) : 5000
+  if (typeof fetchImpl === 'function') {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), limit)
+    try {
+      const res = await fetchImpl('https://web.whatsapp.com/sw.js', {
+        signal: ctrl.signal,
+        headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
+      })
+      if (res && res.ok) {
+        const m = /\\?"client_revision\\?"\s*:\s*(\d+)/.exec(await res.text())
+        if (m) return { version: [2, 3000, Number(m[1])], source: 'web.whatsapp.com', note }
+        note = (note ? `${note}; ` : '') + 'web.whatsapp.com answered without a client_revision'
+      } else {
+        note = (note ? `${note}; ` : '') + `web.whatsapp.com answered ${res ? res.status : 'nothing'}`
+      }
+    } catch (err) {
+      note = (note ? `${note}; ` : '') + `web.whatsapp.com unreachable: ${err && err.name === 'AbortError' ? `no answer in ${limit} ms` : (err && err.message) || err}`
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  const { version } = await fetchLatest()
+  return { version, source: 'baileys', note }
+}
+// <<< wa-web-version
+
 export async function createAdapter({ paths, tz = 'America/Bogota', env = process.env, senderName = 'Me' }) {
   const { baileys, makeWASocket } = await loadBaileys()
   const { useAtomicMultiFileAuthState, cleanupAuthTemps } = await import('../../atomic-auth-state.mjs')
@@ -143,7 +186,7 @@ export async function createAdapter({ paths, tz = 'America/Bogota', env = proces
     }
     let version
     try {
-      version = (await baileys.fetchLatestBaileysVersion()).version
+      version = (await resolveWaWebVersion({ env, fetchLatest: baileys.fetchLatestBaileysVersion })).version
     } catch (err) {
       throw assertNetwork(tagged('no-net', `Cannot determine WhatsApp version: ${err.message}`))
     }
