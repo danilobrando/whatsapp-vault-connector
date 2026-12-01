@@ -46,6 +46,18 @@ for (const file of COPIES) {
     assert.equal(r.source, 'web.whatsapp.com')
   })
 
+  test(`${file}: asks for sw.js the way a browser does (a user agent alone gets 400)`, async () => {
+    const resolve = await load(file)
+    let seen
+    const r = await resolve({ env: {}, fetchImpl: async (url, init) => { seen = { url, headers: init.headers }; return { ok: true, status: 200, text: async () => SW_JS } }, fetchLatest })
+    assert.equal(r.source, 'web.whatsapp.com')
+    assert.equal(seen.url, 'https://web.whatsapp.com/sw.js')
+    for (const [k, v] of Object.entries({ accept: '*/*', 'sec-fetch-dest': 'serviceworker', 'sec-fetch-mode': 'same-origin', 'sec-fetch-site': 'same-origin', 'service-worker': 'script' })) {
+      assert.equal(seen.headers[k], v, k)
+    }
+    assert.match(seen.headers['user-agent'], /Chrome\//)
+  })
+
   test(`${file}: WA_WEB_VERSION wins and nothing is fetched`, async () => {
     const resolve = await load(file)
     let fetched = false

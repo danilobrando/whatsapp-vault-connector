@@ -144,7 +144,16 @@ async function resolveWaWebVersion({ env = process.env, fetchImpl = globalThis.f
     try {
       const res = await fetchImpl('https://web.whatsapp.com/sw.js', {
         signal: ctrl.signal,
-        headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
+        // A browser user agent alone gets 400 (seen 2026-11-30); the fetch
+        // metadata a browser sends for its service worker gets the page.
+        headers: {
+          'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          accept: '*/*',
+          'sec-fetch-dest': 'serviceworker',
+          'sec-fetch-mode': 'same-origin',
+          'sec-fetch-site': 'same-origin',
+          'service-worker': 'script',
+        },
       })
       if (res && res.ok) {
         const m = /\\?"client_revision\\?"\s*:\s*(\d+)/.exec(await res.text())
