@@ -139,7 +139,8 @@ def _label_refusal() -> str | None:
         except Exception:
             unreadable = True
     if unreadable:
-        advice = (f" {LAUNCHD_PLIST} cannot be read: move or delete it, then re-run this "
+        advice = (f" {LAUNCHD_PLIST} cannot be read. If it is this install's, move it aside and "
+                  "re-run install.sh; if another install on this Mac uses it, leave it and re-run this "
                   "install's install.sh with its own labels.")
     elif where:
         advice = (" Do NOT re-run install.sh without labels: it would take over that install. "
@@ -288,12 +289,15 @@ def _daemon_identity(pid: int) -> str:
     cwd = _pid_cwd(pid)
     if cwd is not None and os.path.exists(cwd):
         return OURS if _same_path(cwd, SCRIPT_DIR) else NOT_OURS
+    # launchd's PID for this install's verified label is proof on its own; ask
+    # it before calling an unreadable or odd cwd someone else's (lsof escapes
+    # a backslash or a tab in a path without "\\x").
+    if DAEMON_LABEL_VERIFIED and _launchd_pid() == pid:
+        return OURS
     if cwd is not None and "\\x" not in cwd:
         # A readable cwd that no longer exists: that install's folder is gone,
         # and this install's folder exists (this file runs from it).
         return NOT_OURS
-    if DAEMON_LABEL_VERIFIED and _launchd_pid() == pid:
-        return OURS
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

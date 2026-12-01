@@ -144,7 +144,7 @@ for _plist in "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_DAEMON}.plist" "$HOME/
     _owner="$(plist_owner_dir "$_plist")"
     if [ -z "$_owner" ]; then
       err "$_plist cannot be read (no WorkingDirectory or watchdog path). No job, script or credential was changed."
-      err "Move or delete that file, then run install.sh again."
+      err "If it is this install's, move it aside and run install.sh again; if another install on this Mac uses it, leave it and give this install its own labels."
       exit 1
     fi
     err "$(basename "$_plist" .plist) belongs to another install ($_owner), not $SCRIPTS_DIR."
@@ -175,8 +175,8 @@ def shared_class(path, scripts):
     if not os.path.isfile(path): return "free"
     try: text = open(path, encoding="utf-8", errors="replace").read()
     except OSError: return "unknown"
-    lines = "\n".join(re.sub(r"\s+#.*$", "", l) for l in text.splitlines() if not l.lstrip().startswith("#"))
-    for pat in (r'"'"'^SCRIPTS_DIR="([^"]+)"'"'"', r'"'"'^cd "([^"]+)" && exec node'"'"', r'"'"'python3 "([^"]+)/wa-fix\.py"'"'"'):
+    lines = "\n".join(re.sub(r"\s+#[^\"'"'"']*$", "", l) for l in text.splitlines() if not l.lstrip().startswith("#"))
+    for pat in (r'"'"'^SCRIPTS_DIR="([^"\n]+)"'"'"', r'"'"'^cd "([^"\n]+)" && exec node'"'"', r'"'"'python3 "([^"\n]+)/wa-fix\.py"'"'"'):
         m = re.search(pat, lines, re.M)
         if not m: continue
         owner = m.group(1)
@@ -185,7 +185,7 @@ def shared_class(path, scripts):
         try: return "own" if os.path.samefile(owner, scripts) else "foreign"
         except OSError: return "unknown"
     s = str(scripts).rstrip("/")
-    if re.search(r"(?:^|[\s\"'"'"'=])" + re.escape(s) + r"(?=[/\"'"'"']|$)", lines, re.M): return "own-edited"
+    if re.search(r"[\"'"'"']" + re.escape(s) + r"(?=[/\"'"'"'])|(?:^|[\s=])" + re.escape(s) + r"(?=[/\s;&|)]|$)", lines, re.M): return "own-edited"
     return "unknown"
 
 print(shared_class(sys.argv[1], sys.argv[2]))
@@ -198,7 +198,7 @@ try:
     t = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 except OSError:
     sys.exit(0)
-for pat in (r"^SCRIPTS_DIR=\"([^\"$]+)\"", r"^cd \"([^\"$]+)\" && exec node", r"python3 \"([^\"]+)/wa-fix\.py\""):
+for pat in (r"^SCRIPTS_DIR=\"([^\"$\n]+)\"", r"^cd \"([^\"$\n]+)\" && exec node", r"python3 \"([^\"\n]+)/wa-fix\.py\""):
     m = re.search(pat, t, re.M)
     if m:
         print(m.group(1)); break

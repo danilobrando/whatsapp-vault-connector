@@ -25,11 +25,11 @@ function putStub(bin, name) {
   fs.writeFileSync(file, body, { mode: 0o755 })
 }
 
-export function createUpdateFixture({ mcp = 'false', installedBaileysVersion = '6.7.24', installedConnectorVersion = '3.0.1' } = {}) {
+export function createUpdateFixture({ mcp = 'false', installedBaileysVersion = '6.7.24', installedConnectorVersion = '3.0.1', vaultName = 'vault' } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 's3-0963-update-'))
   const home = path.join(temp, 'home')
   const source = path.join(temp, 'package')
-  const scriptsDir = path.join(home, 'vault', 'connectors', 'whatsapp')
+  const scriptsDir = path.join(home, vaultName, 'connectors', 'whatsapp')
   const agents = path.join(home, 'Library', 'LaunchAgents')
   const stubBin = path.join(temp, 'bin')
   const log = path.join(temp, 'stub.log')

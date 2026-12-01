@@ -456,3 +456,36 @@ El consejo intermedio para un archivo sin dueño legible dice lo mismo, condicio
 **Sin prueba propia:** `pgrep -u` (haría falta otro usuario) y «terminó entre `ps` y `lsof`» (carrera).
 
 **Suites:** Mac 137/137 dos veces y Windows 25/25. ZIP Mac `fbdf0670…97e2`; el de Windows no cambia. El lanzador y la skill de Danny dan `own` para su carpeta y `foreign` para Soporte. Nada en vivo. Huellas iguales y daemon 5048.
+
+## Ronda 15: regresión de R14 con « #» en la ruta, 30-nov
+
+La revisión de `73f2ceb` dio «lista con cambios», sin P1. El P2 venía de R14: el recorte de comentarios al final de línea (`\s+#.*$`) también cortaba dentro de las comillas, y el patrón `"([^"]+)"` podía cruzar de línea. Con un vault como «José # Meta», la dueña dejaba de reconocer sus archivos (salían `stale` o `unknown`), y una segunda instalación podía pisar el lanzador 3.1.0.
+
+**Corrección, igual en las cuatro copias:**
+- se recorta un comentario solo si detrás del `#` no hay comillas: `\s+#[^"']*$`;
+- las rutas capturadas no cruzan líneas: `"([^"\n]+)"`, también en `global_owner_dir`.
+- Con eso, en «José # Meta» el lanzador 3.1.0, el 2.12.1 y la skill dan `own` para la dueña y `foreign` para la otra. Los falsos propios siguen en `unknown`.
+
+**P3 cerrados:**
+- P3-1: el aviso de un plist ilegible queda condicionado en `install.sh`, `update.sh` y `wa-fix`: si es de esta instalación, apartarlo; si lo usa otra, dejarlo y usar etiquetas propias.
+- P3-2: en `wa-fix` y en el watchdog, el PID de launchd para la etiqueta verificada se consulta antes de declarar ajena una carpeta inexistente. `lsof` escapa la barra invertida y el tabulador sin `\x`.
+- P3-3: un lanzador propio sin comillas (`cd /ruta && …`, `cd /ruta; …`) vuelve a reconocerse como propio. Con comillas, el límite sigue siendo `/` o comilla.
+
+**Pruebas nuevas, aisladas:**
+- la dueña en «José # Meta» renueva sus archivos y los reconoce en la actualización siguiente;
+- una segunda instalación, por `update.sh` y por `install.sh`, deja los de la dueña byte a byte, con los dos lanzadores, también tras su `--rollback`;
+- el rollback y la recuperación de otra instalación no tocan archivos creados después por la dueña;
+- la dueña recupera su lanzador con `--rollback` y con la recuperación tras `SIGKILL`;
+- launchd gana sobre un cwd raro;
+- lanzador propio sin comillas.
+
+**Mutantes, todos en rojo:**
+- el recorte viejo en cada una de las cuatro copias, por separado;
+- launchd consultado después, en `wa-fix` y en el watchdog;
+- sin aceptar la ruta sin comillas.
+- Al principio sobrevivían las copias del `--rollback`, de la recuperación y de `install.sh`; se les agregaron pruebas.
+- El mutante «rutas que cruzan líneas» sobrevive solo: protege junto con el recorte, que ya tiene prueba propia.
+
+**Suites:** Mac 145/145 dos veces y Windows 25/25. ZIP Mac `99304438…f139`; el de Windows no cambia. El lanzador y la skill de Danny dan `own` para su carpeta y `foreign` para Soporte. Nada en vivo y daemon 5048.
+
+**Huellas:** `~/.claude/settings.json` cambió a las 20:38, durante esta ronda, pero no por ella. Ninguna prueba usa el HOME real. El archivo no contiene rutas de prueba y su única línea de WhatsApp, el gancho de Danny, está intacta. Es configuración general de Claude que escriben la app y otras sesiones. No se movió la línea base.

@@ -527,8 +527,8 @@ const LAUNCHER_FORMS = {
   '2.12': (dir) => `#!/bin/bash\nexport WA_SENDER_NAME="Personal"\ncd "${dir}" && exec node mcp-server.mjs\n`,
 }
 
-function personalShared(f, form) {
-  const personal = path.join(f.home, 'personal vault ⚙️', 'connectors', 'whatsapp')
+function personalShared(f, form, vault = 'personal vault ⚙️') {
+  const personal = path.join(f.home, vault, 'connectors', 'whatsapp')
   fs.mkdirSync(personal, { recursive: true })
   const files = {
     launcher: path.join(f.home, '.claude', 'whatsapp-mcp.sh'),
@@ -1072,5 +1072,184 @@ test('R13 P3-1: a daemon.mjs whose folder was removed is not "maybe mine": the o
     assert.equal(doctor(soporte, e)['daemon-process'].status, 'FAIL')
   } finally {
     cleanup(fx, [gp])
+  }
+})
+
+// ── R14: a folder name with " #" ─────────────────────────────────────────────
+test('R14 P2-1: the owner in «José # Meta» renews its shared files on its own update', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true', vaultName: 'José # Meta' })
+  try {
+    fs.rmSync(path.join(f.scriptsDir, '.mcp-enabled'))
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    fs.writeFileSync(launcher, LAUNCHER_FORMS['2.12'](f.scriptsDir))
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    const text = fs.readFileSync(launcher, 'utf8')
+    assert.ok(text.includes(`SCRIPTS_DIR="${f.scriptsDir}"`), text)
+    assert.equal(fs.readFileSync(path.join(f.scriptsDir, '.mcp-enabled'), 'utf8'), 'true\n')
+    assert.doesNotMatch(r.stderr, /edited by hand|no WhatsApp MCP tools|may not work/)
+    // A second update of the owner still recognizes the 3.x launcher it just wrote.
+    const again = runUpdate(f, ['--source', f.source])
+    assert.equal(again.status, 0, again.stdout + again.stderr)
+    assert.doesNotMatch(again.stderr, /edited by hand|no WhatsApp MCP tools|may not work/)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R14 P2-1: a second install never takes the shared files of an owner in «José # Meta»', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  for (const form of Object.keys(LAUNCHER_FORMS)) {
+    const f = createUpdateFixture({ mcp: 'true' })
+    try {
+      const files = personalShared(f, form, 'José # Meta')
+      const before = sharedBytes(files)
+      const r = runUpdate(f, ['--source', f.source])
+      assert.equal(r.status, 0, r.stdout + r.stderr)
+      const lines = r.stderr.trim().split('\n')
+      assert.match(lines[lines.length - 1], /NOTE: this install has no WhatsApp MCP tools\. .*belongs to the install at .*José # Meta/, form)
+      assert.deepEqual(sharedBytes(files), before)
+      const rb = runUpdate(f, ['--rollback'])
+      assert.equal(rb.status, 0, rb.stdout + rb.stderr)
+      assert.deepEqual(sharedBytes(files), before)
+    } finally {
+      cleanupFixture(f)
+    }
+  }
+})
+
+test('R14 P3-2: launchd vouching for our label wins over an odd cwd from lsof', async () => {
+  const fx = fixture()
+  const personal = makeInstall(fx, 'personal')
+  writePlists(fx, DEFAULT_LABEL, personal)
+  // lsof prints a path that does not exist (as with an escaped backslash or tab).
+  const oddLsof = path.join(fx.stub, 'lsof-odd')
+  fs.writeFileSync(oddLsof, '#!/bin/sh\nprintf "p1\\nfcwd\\nn/does/not/exist\\\\011here\\n"\n', { mode: 0o755 })
+  const pp = startDaemon(personal)
+  try {
+    await waitAlive(pp.pid)
+    const e = env(fx, { WA_LSOF_BIN: oddLsof, STUB_LIST_LABEL: DEFAULT_LABEL, STUB_LIST_PID: String(pp.pid) })
+    assert.equal(daemonPid(personal, e), String(pp.pid))
+    assert.equal(watchdog(personal, e).pid, String(pp.pid))
+  } finally {
+    cleanup(fx, [pp])
+  }
+})
+
+test('R14 P3-3: an own launcher edited without quotes is still recognized as this install\'s', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const edited = `#!/bin/bash\ncd ${f.scriptsDir} && exec /opt/homebrew/bin/node mcp-server.mjs\n`
+    fs.writeFileSync(launcher, edited)
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(fs.readFileSync(launcher, 'utf8'), /^SCRIPTS_DIR="/m)
+    assert.equal(fs.readFileSync(`${launcher}.bak`, 'utf8'), edited)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R14 P2-1: rollback leaves shared files an owner in «José # Meta» created after the snapshot', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture() // MCP off: snapshot records the launcher as absent
+  try {
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    const files = personalShared(f, '3.x', 'José # Meta')
+    const later = sharedBytes(files)
+    const rb = runUpdate(f, ['--rollback'])
+    assert.equal(rb.status, 0, rb.stdout + rb.stderr)
+    assert.deepEqual(sharedBytes(files), later)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R14 P2-1: recovery of an interrupted update leaves an owner in «José # Meta» alone', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    f.env.WA_UPDATE_HEALTH_SECONDS = '30'
+    f.env.STUB_DAEMON_NEVER_START = '1'
+    const { spawn } = await import('node:child_process')
+    const child = spawn('/bin/bash', [f.installScript, '--source', f.source], { env: f.env, stdio: 'ignore', detached: true })
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    for (let i = 0; i < 200 && !/^SCRIPTS_DIR="/m.test(fs.existsSync(launcher) ? fs.readFileSync(launcher, 'utf8') : ''); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    assert.match(fs.readFileSync(launcher, 'utf8'), /^SCRIPTS_DIR="/m, 'updater never wrote the launcher')
+    process.kill(-child.pid, 'SIGKILL')
+    await new Promise((resolve) => child.once('exit', resolve))
+    const files = personalShared(f, '3.x', 'José # Meta')
+    const later = sharedBytes(files)
+    f.env.WA_UPDATE_HEALTH_SECONDS = '2'
+    delete f.env.STUB_DAEMON_NEVER_START
+    const next = runUpdate(f, ['--rollback'])
+    assert.match(next.stdout + next.stderr, /interrupted transaction rolled back/)
+    assert.deepEqual(sharedBytes(files), later)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R14 P2-1: install.sh of a second install leaves an owner in «José # Meta» alone', async () => {
+  const { createUpdateFixture, cleanupFixture } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const files = personalShared(f, '3.x', 'José # Meta')
+    const before = sharedBytes(files)
+    const r = await installWithMcp(f)
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stdout + r.stderr, /belongs to the install at .*José # Meta/)
+    assert.deepEqual(sharedBytes(files), before)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R14 P2-1: the owner in «José # Meta» gets its own launcher back on --rollback and on interrupted recovery', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  // --rollback
+  let f = createUpdateFixture({ mcp: 'true', vaultName: 'José # Meta' })
+  try {
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const old = LAUNCHER_FORMS['2.12'](f.scriptsDir)
+    fs.writeFileSync(launcher, old)
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.notEqual(fs.readFileSync(launcher, 'utf8'), old)
+    const rb = runUpdate(f, ['--rollback'])
+    assert.equal(rb.status, 0, rb.stdout + rb.stderr)
+    assert.equal(fs.readFileSync(launcher, 'utf8'), old, 'rollback')
+  } finally {
+    cleanupFixture(f)
+  }
+  // recovery after SIGKILL
+  f = createUpdateFixture({ mcp: 'true', vaultName: 'José # Meta' })
+  try {
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const old = LAUNCHER_FORMS['2.12'](f.scriptsDir)
+    fs.writeFileSync(launcher, old)
+    f.env.WA_UPDATE_HEALTH_SECONDS = '30'
+    f.env.STUB_DAEMON_NEVER_START = '1'
+    const { spawn } = await import('node:child_process')
+    const child = spawn('/bin/bash', [f.installScript, '--source', f.source], { env: f.env, stdio: 'ignore', detached: true })
+    for (let i = 0; i < 200 && !/^SCRIPTS_DIR="/m.test(fs.readFileSync(launcher, 'utf8')); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    assert.match(fs.readFileSync(launcher, 'utf8'), /^SCRIPTS_DIR="/m, 'updater never wrote the launcher')
+    process.kill(-child.pid, 'SIGKILL')
+    await new Promise((resolve) => child.once('exit', resolve))
+    f.env.WA_UPDATE_HEALTH_SECONDS = '2'
+    delete f.env.STUB_DAEMON_NEVER_START
+    const next = runUpdate(f, ['--rollback'])
+    assert.match(next.stdout + next.stderr, /interrupted transaction rolled back/)
+    assert.equal(fs.readFileSync(launcher, 'utf8'), old, 'recovery')
+  } finally {
+    cleanupFixture(f)
   }
 })

@@ -197,9 +197,10 @@ daemon_identity() {
     if [ "$cwd" -ef "$SCRIPT_DIR" ]; then echo ours; else echo other; fi
     return 0
   fi
+  # launchd's PID for the verified label is proof on its own: ask it first.
+  if [ "$(launchd_pid)" = "$p" ]; then echo ours; return 0; fi
   # A readable cwd that no longer exists belongs to a removed install.
   case "$cwd" in ''|*'\x'*) ;; *) echo other; return 0 ;; esac
-  if [ "$(launchd_pid)" = "$p" ]; then echo ours; return 0; fi
   # Exited between ps and lsof: not a daemon of anyone's any more.
   kill -0 "$p" 2>/dev/null || { echo other; return 0; }
   echo unknown
