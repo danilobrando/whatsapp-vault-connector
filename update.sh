@@ -94,8 +94,40 @@ fi
 # ~/.claude/whatsapp-mcp.sh and ~/.claude/skills/whatsapp-recovery/SKILL.md
 # have one fixed name per Mac. A second install (support account) writing them
 # would point the first install's MCP tools and recovery skill at the second
-# account. Until per-instance names exist, a file that names another existing
-# install folder is left alone.
+# account. Until per-instance names exist, each file is classified (see
+# shared_class) and only this install's own files are renewed.
+global_class() {
+  python3 -c '
+import sys
+
+def shared_class(path, scripts):
+    """own | own-edited | free | stale | foreign | unknown for a shared ~/.claude file.
+
+    own: names this install'"'"'s folder in a known form. own-edited: no known
+    form, but a non-comment line names this folder exactly. free: absent.
+    stale: names an absolute folder that no longer exists. foreign: names
+    another existing folder. unknown: anything else (hand-edited, $VAR, ~).
+    """
+    import os, re
+    if not os.path.isfile(path): return "free"
+    try: text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError: return "unknown"
+    lines = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    for pat in (r'"'"'^SCRIPTS_DIR="([^"]+)"'"'"', r'"'"'^cd "([^"]+)" && exec node'"'"', r'"'"'python3 "([^"]+)/wa-fix\.py"'"'"'):
+        m = re.search(pat, lines, re.M)
+        if not m: continue
+        owner = m.group(1)
+        if not owner.startswith("/") or "$" in owner or "~" in owner: break
+        if not os.path.exists(owner): return "stale"
+        try: return "own" if os.path.samefile(owner, scripts) else "foreign"
+        except OSError: return "unknown"
+    s = str(scripts).rstrip("/")
+    if re.search(re.escape(s) + r"(?=[/\"'"'"' \t]|$)", lines, re.M): return "own-edited"
+    return "unknown"
+
+print(shared_class(sys.argv[1], sys.argv[2]))
+' "$1" "$2" 2>/dev/null || echo unknown
+}
 global_owner_dir() {
   python3 -c '
 import re, sys
@@ -109,46 +141,52 @@ for pat in (r"^SCRIPTS_DIR=\"([^\"$]+)\"", r"^cd \"([^\"$]+)\" && exec node", r"
         print(m.group(1)); break
 ' "$1" 2>/dev/null || true
 }
-# Exit 0 (foreign: do not write, restore or remove) unless FILE is absent,
-# names DIR, or names a folder that no longer exists. A file edited by hand so
-# that its folder cannot be read is foreign unless it mentions DIR literally.
+# Exit 0 when FILE must not be written, restored or removed by this install.
 global_is_foreign() {
-  local f="$1" dir="$2" owner
-  [ -f "$f" ] || return 1
-  owner="$(global_owner_dir "$f")"
-  if [ -z "$owner" ]; then
-    grep -qF -- "$dir" "$f" 2>/dev/null && return 1
-    return 0
-  fi
-  [ -e "$owner" ] || return 1
-  if [ -e "$dir" ] && [ "$owner" -ef "$dir" ]; then return 1; fi
-  return 0
+  case "$(global_class "$1" "$2")" in foreign|unknown) return 0 ;; *) return 1 ;; esac
 }
 # What to tell the person when a shared file is left alone.
 global_foreign_advice() {
   local f="$1" owner
   owner="$(global_owner_dir "$f")"
-  if [ -n "$owner" ]; then
+  if [ "$(global_class "$f" "$SCRIPTS_DIR")" = foreign ] && [ -n "$owner" ]; then
     printf '%s belongs to the install at %s; not replacing it. If that install is no longer used, delete the file and run again.' "$f" "$owner"
   else
     printf 'cannot tell which install %s belongs to (edited by hand?); not replacing it. Move or delete it, then run again.' "$f"
   fi
 }
-# Keep a copy of a hand-edited file of this install before regenerating it.
+# Copy a hand-edited file of this install before regenerating it. Fails (and
+# the caller does not write) if the copy cannot be made.
 global_backup_if_edited() {
-  [ -f "$1" ] && [ -z "$(global_owner_dir "$1")" ] && cp -p "$1" "$1.bak" || true
+  [ "$(global_class "$1" "$SCRIPTS_DIR")" = own-edited ] || return 0
+  cp -p "$1" "$1.bak"
 }
 MCP_LAUNCHER="$HOME/.claude/whatsapp-mcp.sh"
 RECOVERY_SKILL="$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
-LAUNCHER_FOREIGN=false; global_is_foreign "$MCP_LAUNCHER" "$SCRIPTS_DIR" && LAUNCHER_FOREIGN=true
-SKILL_FOREIGN=false; global_is_foreign "$RECOVERY_SKILL" "$SCRIPTS_DIR" && SKILL_FOREIGN=true
-# The launcher and the skill go together: if another install owns either one,
-# this install creates and registers neither (its MCP entry would be visible
-# from the other install's sessions).
-if [ "$LAUNCHER_FOREIGN" = true ] || [ "$SKILL_FOREIGN" = true ]; then
-  SHARED_OWNER_FILE="$MCP_LAUNCHER"; [ "$LAUNCHER_FOREIGN" = true ] || SHARED_OWNER_FILE="$RECOVERY_SKILL"
-  LAUNCHER_FOREIGN=true; SKILL_FOREIGN=true
-fi
+# Decide which shared files this install writes. Run at the start and again
+# right before writing (another install may have written them meanwhile).
+#   own / own-edited: always renewed, even if the other file is someone else's.
+#   free / stale: created only if neither file belongs to someone else, so the
+#     MCP entry of this install never appears next to another install's skill.
+#   foreign / unknown: never written; the person is told why.
+shared_plan() {
+  LAUNCHER_CLASS="$(global_class "$MCP_LAUNCHER" "$SCRIPTS_DIR")"
+  SKILL_CLASS="$(global_class "$RECOVERY_SKILL" "$SCRIPTS_DIR")"
+  SHARED_BLOCKER=""
+  case "$LAUNCHER_CLASS" in foreign|unknown) SHARED_BLOCKER="$MCP_LAUNCHER" ;; esac
+  case "$SKILL_CLASS" in foreign|unknown) [ -n "$SHARED_BLOCKER" ] || SHARED_BLOCKER="$RECOVERY_SKILL" ;; esac
+  LAUNCHER_WRITE=false; SKILL_WRITE=false
+  case "$LAUNCHER_CLASS" in own|own-edited) LAUNCHER_WRITE=true ;; free|stale) [ -n "$SHARED_BLOCKER" ] || LAUNCHER_WRITE=true ;; esac
+  case "$SKILL_CLASS" in own|own-edited) SKILL_WRITE=true ;; free|stale) [ -n "$SHARED_BLOCKER" ] || SKILL_WRITE=true ;; esac
+}
+# Why FILE (with class CLASS) is not written.
+shared_skip_reason() {
+  case "$2" in
+    foreign|unknown) global_foreign_advice "$1" ;;
+    *) printf 'not creating %s: %s' "$1" "$(global_foreign_advice "$SHARED_BLOCKER")" ;;
+  esac
+}
+shared_plan
 
 # A mkdir lock is shared by updates, rollback and credential restoration.
 # exec preserves the PID; only that owner may reuse the lock on re-exec.
@@ -212,21 +250,34 @@ import json, os, pathlib, shutil, subprocess, sys
 root = pathlib.Path(sys.argv[1])
 stale_owners = set(sys.argv[2].splitlines())
 plists = sys.argv[3:]
-import re as _re
 _SHARED = ('/.claude/whatsapp-mcp.sh', '/.claude/skills/whatsapp-recovery/SKILL.md')
-_OWNER = (r'^SCRIPTS_DIR="([^"$]+)"', r'^cd "([^"$]+)" && exec node', r'python3 "([^"]+)/wa-fix\.py"')
+def shared_class(path, scripts):
+    """own | own-edited | free | stale | foreign | unknown for a shared ~/.claude file.
+
+    own: names this install's folder in a known form. own-edited: no known
+    form, but a non-comment line names this folder exactly. free: absent.
+    stale: names an absolute folder that no longer exists. foreign: names
+    another existing folder. unknown: anything else (hand-edited, $VAR, ~).
+    """
+    import os, re
+    if not os.path.isfile(path): return "free"
+    try: text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError: return "unknown"
+    lines = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    for pat in (r'^SCRIPTS_DIR="([^"]+)"', r'^cd "([^"]+)" && exec node', r'python3 "([^"]+)/wa-fix\.py"'):
+        m = re.search(pat, lines, re.M)
+        if not m: continue
+        owner = m.group(1)
+        if not owner.startswith("/") or "$" in owner or "~" in owner: break
+        if not os.path.exists(owner): return "stale"
+        try: return "own" if os.path.samefile(owner, scripts) else "foreign"
+        except OSError: return "unknown"
+    s = str(scripts).rstrip("/")
+    if re.search(re.escape(s) + r"(?=[/\"' \t]|$)", lines, re.M): return "own-edited"
+    return "unknown"
 def shared_not_ours(target, scripts):
-    """A shared ~/.claude file another install owns NOW (same rule as global_is_foreign)."""
-    if not str(target).endswith(_SHARED) or not target.is_file(): return False
-    try: text = target.read_text(encoding='utf-8', errors='replace')
-    except OSError: return True
-    for pat in _OWNER:
-        m = _re.search(pat, text, _re.M)
-        if m:
-            if not os.path.exists(m.group(1)): return False
-            try: return not os.path.samefile(m.group(1), scripts)
-            except OSError: return True
-    return str(scripts) not in text
+    """A shared ~/.claude file this install must not restore or remove NOW."""
+    return str(target).endswith(_SHARED) and shared_class(str(target), str(scripts)) in ('foreign', 'unknown')
 def exists(p): return p.exists() or p.is_symlink()
 def remove(p):
     if p.is_dir() and not p.is_symlink(): shutil.rmtree(p)
@@ -484,21 +535,34 @@ prepared.mkdir(parents=True)
 current.mkdir()
 entries = manifest['entries']
 
-import re as _re
 _SHARED = ('/.claude/whatsapp-mcp.sh', '/.claude/skills/whatsapp-recovery/SKILL.md')
-_OWNER = (r'^SCRIPTS_DIR="([^"$]+)"', r'^cd "([^"$]+)" && exec node', r'python3 "([^"]+)/wa-fix\.py"')
+def shared_class(path, scripts):
+    """own | own-edited | free | stale | foreign | unknown for a shared ~/.claude file.
+
+    own: names this install's folder in a known form. own-edited: no known
+    form, but a non-comment line names this folder exactly. free: absent.
+    stale: names an absolute folder that no longer exists. foreign: names
+    another existing folder. unknown: anything else (hand-edited, $VAR, ~).
+    """
+    import os, re
+    if not os.path.isfile(path): return "free"
+    try: text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError: return "unknown"
+    lines = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    for pat in (r'^SCRIPTS_DIR="([^"]+)"', r'^cd "([^"]+)" && exec node', r'python3 "([^"]+)/wa-fix\.py"'):
+        m = re.search(pat, lines, re.M)
+        if not m: continue
+        owner = m.group(1)
+        if not owner.startswith("/") or "$" in owner or "~" in owner: break
+        if not os.path.exists(owner): return "stale"
+        try: return "own" if os.path.samefile(owner, scripts) else "foreign"
+        except OSError: return "unknown"
+    s = str(scripts).rstrip("/")
+    if re.search(re.escape(s) + r"(?=[/\"' \t]|$)", lines, re.M): return "own-edited"
+    return "unknown"
 def shared_not_ours(target, scripts):
-    """A shared ~/.claude file another install owns NOW (same rule as global_is_foreign)."""
-    if not str(target).endswith(_SHARED) or not target.is_file(): return False
-    try: text = target.read_text(encoding='utf-8', errors='replace')
-    except OSError: return True
-    for pat in _OWNER:
-        m = _re.search(pat, text, _re.M)
-        if m:
-            if not os.path.exists(m.group(1)): return False
-            try: return not os.path.samefile(m.group(1), scripts)
-            except OSError: return True
-    return str(scripts) not in text
+    """A shared ~/.claude file this install must not restore or remove NOW."""
+    return str(target).endswith(_SHARED) and shared_class(str(target), str(scripts)) in ('foreign', 'unknown')
 
 def copy_any(src, dst):
     if src.is_dir() and not src.is_symlink():
@@ -734,7 +798,9 @@ SUFFIX="$(python3 -c "import plistlib,sys; d=plistlib.load(open(sys.argv[1],'rb'
 
 if [ -f "$SCRIPTS_DIR/.mcp-enabled" ]; then
   MCP_ENABLED="$(cat "$SCRIPTS_DIR/.mcp-enabled")"
-elif [ -f "$HOME/.claude/whatsapp-mcp.sh" ] && [ "$LAUNCHER_FOREIGN" = false ]; then
+elif [ -f "$HOME/.claude/whatsapp-mcp.sh" ] && [ "$LAUNCHER_CLASS" != foreign ]; then
+  # A launcher that is not another install's (own, hand-edited, stale) means
+  # this install used MCP: never turn the preference off for it.
   # Preserve the MCP choice from installs made before the preference marker.
   MCP_ENABLED=true
 else
@@ -993,8 +1059,8 @@ PATHS=(
 )
 # Another install's shared launcher or skill is neither snapshotted nor
 # restored by this install's rollback.
-[ "$LAUNCHER_FOREIGN" = true ] || PATHS+=("$HOME/.claude/whatsapp-mcp.sh")
-[ "$SKILL_FOREIGN" = true ] || PATHS+=("$HOME/.claude/skills/whatsapp-recovery/SKILL.md")
+global_is_foreign "$MCP_LAUNCHER" "$SCRIPTS_DIR" || PATHS+=("$HOME/.claude/whatsapp-mcp.sh")
+global_is_foreign "$RECOVERY_SKILL" "$SCRIPTS_DIR" || PATHS+=("$HOME/.claude/skills/whatsapp-recovery/SKILL.md")
 for i in "${!PATHS[@]}"; do
   if [ -e "${PATHS[$i]}" ]; then
     cp -Rp "${PATHS[$i]}" "$TXN_DIR/backup/$i"
@@ -1135,14 +1201,20 @@ substitute "$SCRIPTS_DIR/templates/whatsapp-watchdog.plist.template" "$TXN_DIR/w
 atomic_copy "$TXN_DIR/daemon.plist" "$DAEMON_PLIST"
 atomic_copy "$TXN_DIR/watchdog.plist" "$WATCHDOG_PLIST"
 
-if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_FOREIGN" = true ]; then
-  echo "update: $(global_foreign_advice "$SHARED_OWNER_FILE")" >&2
-elif [ "$MCP_ENABLED" = true ]; then
+shared_plan # again: another install may have written them during npm ci
+MCP_LAUNCHER_STALE=""
+if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_WRITE" = true ] && ! global_backup_if_edited "$MCP_LAUNCHER"; then
+  echo "update: could not back up $MCP_LAUNCHER; leaving it as it is." >&2
+  LAUNCHER_WRITE=false
+fi
+if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_WRITE" = true ]; then
   mkdir -p "$HOME/.claude"
-  global_backup_if_edited "$MCP_LAUNCHER"
   substitute "$SCRIPTS_DIR/templates/whatsapp-mcp.sh.template" "$TXN_DIR/whatsapp-mcp.sh"
   chmod +x "$TXN_DIR/whatsapp-mcp.sh"
   atomic_copy "$TXN_DIR/whatsapp-mcp.sh" "$HOME/.claude/whatsapp-mcp.sh"
+elif [ "$MCP_ENABLED" = true ]; then
+  echo "update: $(shared_skip_reason "$MCP_LAUNCHER" "$LAUNCHER_CLASS")" >&2
+  MCP_LAUNCHER_STALE="$MCP_LAUNCHER"
 fi
 
 PLUGIN_SKILL=""
@@ -1159,11 +1231,14 @@ for key, entries in (data.get('plugins') or {}).items():
 PYEOF
 )"
 fi
-if [ "$SKILL_FOREIGN" = true ]; then
-  [ "$LAUNCHER_FOREIGN" = true ] && [ "$MCP_ENABLED" = true ] || echo "update: $(global_foreign_advice "$SHARED_OWNER_FILE")" >&2
-elif [ -z "$PLUGIN_SKILL" ] || [ -n "${WA_FORCE_SKILL:-}" ]; then
+if [ -n "$PLUGIN_SKILL" ] && [ -z "${WA_FORCE_SKILL:-}" ]; then
+  :
+elif [ "$SKILL_WRITE" != true ]; then
+  echo "update: $(shared_skip_reason "$RECOVERY_SKILL" "$SKILL_CLASS")" >&2
+elif ! global_backup_if_edited "$RECOVERY_SKILL"; then
+  echo "update: could not back up $RECOVERY_SKILL; leaving it as it is." >&2
+else
   mkdir -p "$HOME/.claude/skills/whatsapp-recovery"
-  global_backup_if_edited "$RECOVERY_SKILL"
   substitute "$SCRIPTS_DIR/templates/SKILL.md.template" "$TXN_DIR/recovery-skill.md"
   atomic_copy "$TXN_DIR/recovery-skill.md" "$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
 fi
@@ -1192,3 +1267,8 @@ PREV_PENDING=""
 
 COMMITTED=true
 echo "update: complete from $SOURCE_DIR; MCP=$MCP_ENABLED; authentication directory preserved; rollback snapshot .update-prev/$PREV_ID"
+if [ -n "${MCP_LAUNCHER_STALE:-}" ]; then
+  # Said last and plainly: the update itself worked, but Claude Code's
+  # WhatsApp tools for this install will not load from the old launcher.
+  echo "update: WARNING: WhatsApp MCP tools for this install will not work until you move or delete $MCP_LAUNCHER_STALE and run the update again." >&2
+fi

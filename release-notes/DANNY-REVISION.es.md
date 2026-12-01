@@ -362,3 +362,54 @@ El lanzador falso del arnés (`# legacy MCP launcher`, sin forma) pasó a la for
 **En la Mac**, con una comprobación que solo lee: el lanzador y la skill de Danny dan «propio» para su carpeta y «ajeno» para Soporte. Nada en vivo. Huellas de Danny iguales (daemon 5048).
 
 **Para 3.1.1:** P3-1 de R10 (discos sin montar, carpetas inaccesibles y symlinks rotos) y la ficha `--instance`.
+
+## Ronda 13: el P2 de la revisión de R12, 30-nov
+
+La revisión de `ea8a4c7` dio «lista con cambios», sin P1. El P2: con el criterio invertido, la instalación dueña podía quedar con su MCP roto o apagado sin aviso claro. Pasaba en dos casos: si había editado su lanzador sin la ruta literal, o si su lanzador era propio pero la skill estaba editada.
+
+**Corrección.** Cada archivo compartido se clasifica por separado, con una sola regla. Es idéntica en bash y en los dos bloques Python de restauración:
+
+| Clase | Qué significa |
+|---|---|
+| `own` | Nombra esta carpeta en una forma conocida. |
+| `own-edited` | No tiene forma conocida, pero una línea que no es comentario nombra exactamente esta carpeta. |
+| `free` | No existe. |
+| `stale` | Nombra una carpeta absoluta que ya no existe. |
+| `foreign` | Nombra otra carpeta que existe. |
+| `unknown` | Cualquier otra cosa. |
+
+- `own` y `own-edited` se renuevan siempre, aunque el otro archivo sea ajeno. El acoplamiento solo frena la **creación** de un archivo ausente o viejo.
+- Sin `.mcp-enabled`, un lanzador que no es `foreign` mantiene MCP encendido.
+- Si MCP está encendido y el lanzador no se pudo renovar, la actualización termina con una última línea clara: «WhatsApp MCP tools for this install will not work until you move or delete … and run the update again».
+
+**P3 cerrados:**
+- P3-1: una carpeta escrita con `$` o `~` es `unknown`, no «ya no existe».
+- P3-2: la ruta propia cuenta solo fuera de comentarios y seguida de `/`, comillas, espacio o fin de línea.
+- P3-3: la clasificación se repite justo antes de escribir. Queda para 3.1.1 el candado común entre dos instalaciones simultáneas.
+- P3-4: no se regenera si no se pudo hacer el `.bak`. `install.sh` conserva una entrada `whatsapp` que no es un objeto, sin romperse, y ya no anuncia «registered» cuando la conserva.
+
+**Prueba que dependía de la carga.** Dos aserciones de R8 aceptan ahora FAIL o el WARN «Could not tell whether». Bajo la suite en paralelo, el `daemon.mjs` de otra prueba puede morir en medio del chequeo y quedar con dueño desconocido. En los dos casos no se reinicia nada, y la prueba de P2-1 de R8 sigue fijando el WARN exacto.
+
+**Pruebas nuevas (8), aisladas:**
+- lanzador 2.x propio con la skill editada, por `update.sh` y por `install.sh`;
+- lanzador propio con `$HOME`: MCP sigue encendido y el aviso queda al final;
+- skill con `$HOME` y con `~`;
+- ruta propia solo en un comentario, y carpeta `…-soporte` que tiene la ruta propia como prefijo;
+- `.bak` que no se puede escribir;
+- entrada MCP que no es un objeto;
+- otra instalación que escribe el lanzador durante `npm ci`.
+
+**Mutantes, todos en rojo:**
+- acoplamiento que frena lo propio, en `update.sh` y en `install.sh` (el de `install.sh` sobrevivió al principio y se le agregó prueba);
+- preferencia MCP solo con `own`;
+- sin aviso final;
+- `$` y `~` tomados como rutas;
+- comentarios que cuentan;
+- subcadena suficiente;
+- escribir aunque falle el `.bak`;
+- entrada que no es un objeto;
+- sin reclasificar antes de escribir.
+
+**Suites:** Mac 135/135 y Windows 25/25. ZIP Mac `94f5f0dd…eda3`; el de Windows no cambia.
+
+**En la Mac**, con una comprobación que solo lee: el lanzador y la skill de Danny dan `own` para su carpeta y `foreign` para Soporte. Nada en vivo. Huellas iguales y daemon 5048.

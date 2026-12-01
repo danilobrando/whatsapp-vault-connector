@@ -106,6 +106,13 @@ function pyEval(dir, e, expr, wafix = path.join(dir, 'wa-fix.py')) {
 
 const daemonPid = (dir, e, wafix) => pyEval(dir, e, 'wa._daemon_pid()', wafix)
 
+// "Not running here": FAIL, or WARN when a daemon.mjs of ANOTHER test running
+// in parallel exits mid-check (its cwd vanishes, so its owner is unknown).
+// Either way nothing is restarted; R8 P2-1 pins the WARN path exactly.
+function assertNoOwnDaemon(check) {
+  assert.ok(check.status === 'FAIL' || (check.status === 'WARN' && /Could not tell whether/.test(check.detail)), `${check.status}: ${check.detail}`)
+}
+
 function doctor(dir, e) {
   const r = spawnSync('python3', [path.join(dir, 'wa-fix.py'), 'doctor', '--json'], { cwd: dir, env: e, encoding: 'utf8', timeout: 60000 })
   const json = JSON.parse(r.stdout)
@@ -199,7 +206,7 @@ test('F3: with only the personal daemon alive, the support install sees no daemo
     assert.equal(daemonPid(personal, e), String(pp.pid))
     assert.equal(daemonPid(soporte, e), 'None')
     assert.equal(watchdog(soporte, e).pid, '')
-    assert.equal(doctor(soporte, e)['daemon-process'].status, 'FAIL')
+    assertNoOwnDaemon(doctor(soporte, e)['daemon-process'])
   } finally {
     cleanup(fx, [pp])
   }
@@ -257,7 +264,7 @@ test('R8 P1-2: an install with no plist of its own never touches the default lab
       fs.rmSync(fx.log, { force: true })
       assert.equal(pyEval(soporte, e, 'wa.DAEMON_LABEL_VERIFIED'), 'False')
       const checks = doctor(soporte, e)
-      assert.equal(checks['daemon-process'].status, 'FAIL')
+      assertNoOwnDaemon(checks['daemon-process'])
       assert.equal(checks['launchd-plist'].status, 'FAIL')
       assert.match(checks['launchd-plist'].detail, /another install/)
       // The advice must not lead to a label-less re-install that takes over the other install.
@@ -810,7 +817,7 @@ test('R11 P3-1: install.sh keeps an existing whatsapp MCP entry that runs someth
     fs.writeFileSync(mcpJson, entry)
     const r = await installWithMcp(f)
     assert.equal(r.status, 0, r.stdout + r.stderr)
-    assert.match(r.stdout + r.stderr, /left the existing 'whatsapp' MCP entry/)
+    assert.match(r.stdout + r.stderr, /left the existing 'whatsapp' MCP entry/i)
     assert.equal(fs.readFileSync(mcpJson, 'utf8'), entry)
   } finally {
     cleanupFixture(f)
@@ -848,6 +855,167 @@ test('R11 P2-2: rollback leaves a hand-edited launcher another install wrote aft
     const rb = runUpdate(f, ['--rollback'])
     assert.equal(rb.status, 0, rb.stdout + rb.stderr)
     assert.equal(fs.readFileSync(launcher, 'utf8'), edited)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+// ── R12: the owning install keeps a working MCP ──────────────────────────────
+test('R12 P2-1: own 2.x launcher + hand-edited skill: the launcher is renewed and MCP stays on', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    fs.rmSync(path.join(f.scriptsDir, '.mcp-enabled')) // every 2.x install
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const skill = path.join(f.home, '.claude', 'skills', 'whatsapp-recovery', 'SKILL.md')
+    fs.writeFileSync(launcher, LAUNCHER_FORMS['2.12'](f.scriptsDir))
+    fs.mkdirSync(path.dirname(skill), { recursive: true })
+    const editedSkill = '---\nname: whatsapp-recovery\n---\nRun `python3 "$HOME/vault/connectors/whatsapp/wa-fix.py" doctor`.\n'
+    fs.writeFileSync(skill, editedSkill)
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(fs.readFileSync(launcher, 'utf8'), /^SCRIPTS_DIR="/m)
+    assert.equal(fs.readFileSync(path.join(f.scriptsDir, '.mcp-enabled'), 'utf8'), 'true\n')
+    assert.equal(fs.readFileSync(skill, 'utf8'), editedSkill)
+    assert.doesNotMatch(r.stderr, /will not work/)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R12 P2-1: an own launcher edited with $HOME keeps MCP on and ends with a plain warning', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    fs.rmSync(path.join(f.scriptsDir, '.mcp-enabled'))
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const edited = '#!/bin/bash\ncd "$HOME/vault/connectors/whatsapp" && exec node mcp-server.mjs\n'
+    fs.writeFileSync(launcher, edited)
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.equal(fs.readFileSync(path.join(f.scriptsDir, '.mcp-enabled'), 'utf8'), 'true\n')
+    assert.equal(fs.readFileSync(launcher, 'utf8'), edited)
+    const lines = r.stderr.trim().split('\n')
+    assert.match(lines[lines.length - 1], /WARNING: WhatsApp MCP tools for this install will not work until you move or delete .*whatsapp-mcp\.sh/)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R12 P3-1: a skill naming another folder through $HOME or ~ is not treated as abandoned', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  for (const ref of ['$HOME/personal/connectors/whatsapp', '~/personal/connectors/whatsapp']) {
+    const f = createUpdateFixture({ mcp: 'true' })
+    try {
+      const skill = path.join(f.home, '.claude', 'skills', 'whatsapp-recovery', 'SKILL.md')
+      fs.mkdirSync(path.dirname(skill), { recursive: true })
+      const text = `---\nname: whatsapp-recovery\n---\nRun \`python3 "${ref}/wa-fix.py" doctor\`.\n`
+      fs.writeFileSync(skill, text)
+      fs.rmSync(path.join(f.home, '.claude', 'whatsapp-mcp.sh')) // nothing of this install's yet
+      const r = runUpdate(f, ['--source', f.source])
+      assert.equal(r.status, 0, r.stdout + r.stderr)
+      assert.equal(fs.readFileSync(skill, 'utf8'), text, ref)
+      assert.ok(!fs.existsSync(path.join(f.home, '.claude', 'whatsapp-mcp.sh')), `launcher created next to ${ref}`)
+    } finally {
+      cleanupFixture(f)
+    }
+  }
+})
+
+test('R12 P3-2: a path only in a comment, or as the prefix of another folder, is not "mine"', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  for (const make of [
+    (dir) => `#!/bin/bash\n# was: ${dir}\ncd "$HOME/elsewhere"\nexec node mcp-server.mjs\n`,
+    (dir) => `#!/bin/bash\ncd "${dir}-soporte"\nexec node mcp-server.mjs\n`,
+  ]) {
+    const f = createUpdateFixture({ mcp: 'true' })
+    try {
+      fs.mkdirSync(`${f.scriptsDir}-soporte`, { recursive: true })
+      const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+      const text = make(f.scriptsDir)
+      fs.writeFileSync(launcher, text)
+      const r = runUpdate(f, ['--source', f.source])
+      assert.equal(r.status, 0, r.stdout + r.stderr)
+      assert.equal(fs.readFileSync(launcher, 'utf8'), text)
+      assert.ok(!fs.existsSync(`${launcher}.bak`))
+    } finally {
+      cleanupFixture(f)
+    }
+  }
+})
+
+test('R12 P3-4: an own hand-edited launcher is not regenerated when its .bak cannot be written', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const edited = `#!/bin/bash\ncd "${f.scriptsDir}"\nexec /opt/homebrew/bin/node mcp-server.mjs\n`
+    fs.writeFileSync(launcher, edited)
+    fs.mkdirSync(`${launcher}.bak`, { mode: 0o500 }) // cp into it fails
+    const r = runUpdate(f, ['--source', f.source])
+    fs.chmodSync(`${launcher}.bak`, 0o700)
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stderr, /could not back up/)
+    assert.equal(fs.readFileSync(launcher, 'utf8'), edited)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R12 P3-4: install.sh keeps a non-object whatsapp MCP entry and does not announce a registration', async () => {
+  const { createUpdateFixture, cleanupFixture } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const mcpJson = path.join(f.home, '.mcp.json')
+    const entry = `${JSON.stringify({ mcpServers: { whatsapp: 'disabled-by-hand' } }, null, 2)}\n`
+    fs.writeFileSync(mcpJson, entry)
+    const r = await installWithMcp(f)
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stdout + r.stderr, /left the existing 'whatsapp' MCP entry/i)
+    assert.doesNotMatch(r.stdout + r.stderr, /MCP server 'whatsapp' registered/)
+    assert.equal(fs.readFileSync(mcpJson, 'utf8'), entry)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R12 P3-3: shared files written by another install during npm ci are not overwritten', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    fs.rmSync(launcher, { force: true })
+    const personal = path.join(f.home, 'personal vault ⚙️', 'connectors', 'whatsapp')
+    fs.mkdirSync(personal, { recursive: true })
+    const takeover = LAUNCHER_FORMS['3.x'](personal)
+    // The other install writes the launcher while this update runs npm ci.
+    const npm = path.join(f.stubBin, 'npm')
+    fs.writeFileSync(npm, fs.readFileSync(npm, 'utf8').replace('#!/bin/sh\n', '#!/bin/sh\nif [ "${1:-}" = ci ] && [ ! -f "$TAKEOVER_FILE" ]; then mkdir -p "$(dirname "$TAKEOVER_FILE")"; printf "%s" "$TAKEOVER_TEXT" > "$TAKEOVER_FILE"; fi\n'))
+    f.env.TAKEOVER_FILE = launcher
+    f.env.TAKEOVER_TEXT = takeover
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.equal(fs.readFileSync(launcher, 'utf8'), takeover)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R12 P2-1: install.sh renews its own launcher and registers MCP even with a hand-edited skill', async () => {
+  const { createUpdateFixture, cleanupFixture } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const skill = path.join(f.home, '.claude', 'skills', 'whatsapp-recovery', 'SKILL.md')
+    fs.mkdirSync(path.dirname(skill), { recursive: true })
+    fs.writeFileSync(launcher, LAUNCHER_FORMS['2.12'](f.scriptsDir))
+    const editedSkill = '---\nname: whatsapp-recovery\n---\nmy own notes, no paths\n'
+    fs.writeFileSync(skill, editedSkill)
+    const r = await installWithMcp(f)
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(fs.readFileSync(launcher, 'utf8'), /^SCRIPTS_DIR="/m)
+    assert.match(r.stdout + r.stderr, /MCP server 'whatsapp' registered/)
+    assert.equal(fs.readFileSync(skill, 'utf8'), editedSkill)
   } finally {
     cleanupFixture(f)
   }

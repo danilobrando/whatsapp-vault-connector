@@ -157,8 +157,40 @@ done
 # ~/.claude/whatsapp-mcp.sh and ~/.claude/skills/whatsapp-recovery/SKILL.md
 # have one fixed name per Mac. A second install (support account) writing them
 # would point the first install's MCP tools and recovery skill at the second
-# account. Until per-instance names exist, a file that names another existing
-# install folder is left alone.
+# account. Until per-instance names exist, each file is classified (see
+# shared_class) and only this install's own files are renewed.
+global_class() {
+  python3 -c '
+import sys
+
+def shared_class(path, scripts):
+    """own | own-edited | free | stale | foreign | unknown for a shared ~/.claude file.
+
+    own: names this install'"'"'s folder in a known form. own-edited: no known
+    form, but a non-comment line names this folder exactly. free: absent.
+    stale: names an absolute folder that no longer exists. foreign: names
+    another existing folder. unknown: anything else (hand-edited, $VAR, ~).
+    """
+    import os, re
+    if not os.path.isfile(path): return "free"
+    try: text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError: return "unknown"
+    lines = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    for pat in (r'"'"'^SCRIPTS_DIR="([^"]+)"'"'"', r'"'"'^cd "([^"]+)" && exec node'"'"', r'"'"'python3 "([^"]+)/wa-fix\.py"'"'"'):
+        m = re.search(pat, lines, re.M)
+        if not m: continue
+        owner = m.group(1)
+        if not owner.startswith("/") or "$" in owner or "~" in owner: break
+        if not os.path.exists(owner): return "stale"
+        try: return "own" if os.path.samefile(owner, scripts) else "foreign"
+        except OSError: return "unknown"
+    s = str(scripts).rstrip("/")
+    if re.search(re.escape(s) + r"(?=[/\"'"'"' \t]|$)", lines, re.M): return "own-edited"
+    return "unknown"
+
+print(shared_class(sys.argv[1], sys.argv[2]))
+' "$1" "$2" 2>/dev/null || echo unknown
+}
 global_owner_dir() {
   python3 -c '
 import re, sys
@@ -172,46 +204,52 @@ for pat in (r"^SCRIPTS_DIR=\"([^\"$]+)\"", r"^cd \"([^\"$]+)\" && exec node", r"
         print(m.group(1)); break
 ' "$1" 2>/dev/null || true
 }
-# Exit 0 (foreign: do not write, restore or remove) unless FILE is absent,
-# names DIR, or names a folder that no longer exists. A file edited by hand so
-# that its folder cannot be read is foreign unless it mentions DIR literally.
+# Exit 0 when FILE must not be written, restored or removed by this install.
 global_is_foreign() {
-  local f="$1" dir="$2" owner
-  [ -f "$f" ] || return 1
-  owner="$(global_owner_dir "$f")"
-  if [ -z "$owner" ]; then
-    grep -qF -- "$dir" "$f" 2>/dev/null && return 1
-    return 0
-  fi
-  [ -e "$owner" ] || return 1
-  if [ -e "$dir" ] && [ "$owner" -ef "$dir" ]; then return 1; fi
-  return 0
+  case "$(global_class "$1" "$2")" in foreign|unknown) return 0 ;; *) return 1 ;; esac
 }
 # What to tell the person when a shared file is left alone.
 global_foreign_advice() {
   local f="$1" owner
   owner="$(global_owner_dir "$f")"
-  if [ -n "$owner" ]; then
+  if [ "$(global_class "$f" "$SCRIPTS_DIR")" = foreign ] && [ -n "$owner" ]; then
     printf '%s belongs to the install at %s; not replacing it. If that install is no longer used, delete the file and run again.' "$f" "$owner"
   else
     printf 'cannot tell which install %s belongs to (edited by hand?); not replacing it. Move or delete it, then run again.' "$f"
   fi
 }
-# Keep a copy of a hand-edited file of this install before regenerating it.
+# Copy a hand-edited file of this install before regenerating it. Fails (and
+# the caller does not write) if the copy cannot be made.
 global_backup_if_edited() {
-  [ -f "$1" ] && [ -z "$(global_owner_dir "$1")" ] && cp -p "$1" "$1.bak" || true
+  [ "$(global_class "$1" "$SCRIPTS_DIR")" = own-edited ] || return 0
+  cp -p "$1" "$1.bak"
 }
 MCP_LAUNCHER="$HOME/.claude/whatsapp-mcp.sh"
 RECOVERY_SKILL="$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
-LAUNCHER_FOREIGN=false; global_is_foreign "$MCP_LAUNCHER" "$SCRIPTS_DIR" && LAUNCHER_FOREIGN=true
-SKILL_FOREIGN=false; global_is_foreign "$RECOVERY_SKILL" "$SCRIPTS_DIR" && SKILL_FOREIGN=true
-# The launcher and the skill go together: if another install owns either one,
-# this install creates and registers neither (its MCP entry would be visible
-# from the other install's sessions).
-if [ "$LAUNCHER_FOREIGN" = true ] || [ "$SKILL_FOREIGN" = true ]; then
-  SHARED_OWNER_FILE="$MCP_LAUNCHER"; [ "$LAUNCHER_FOREIGN" = true ] || SHARED_OWNER_FILE="$RECOVERY_SKILL"
-  LAUNCHER_FOREIGN=true; SKILL_FOREIGN=true
-fi
+# Decide which shared files this install writes. Run at the start and again
+# right before writing (another install may have written them meanwhile).
+#   own / own-edited: always renewed, even if the other file is someone else's.
+#   free / stale: created only if neither file belongs to someone else, so the
+#     MCP entry of this install never appears next to another install's skill.
+#   foreign / unknown: never written; the person is told why.
+shared_plan() {
+  LAUNCHER_CLASS="$(global_class "$MCP_LAUNCHER" "$SCRIPTS_DIR")"
+  SKILL_CLASS="$(global_class "$RECOVERY_SKILL" "$SCRIPTS_DIR")"
+  SHARED_BLOCKER=""
+  case "$LAUNCHER_CLASS" in foreign|unknown) SHARED_BLOCKER="$MCP_LAUNCHER" ;; esac
+  case "$SKILL_CLASS" in foreign|unknown) [ -n "$SHARED_BLOCKER" ] || SHARED_BLOCKER="$RECOVERY_SKILL" ;; esac
+  LAUNCHER_WRITE=false; SKILL_WRITE=false
+  case "$LAUNCHER_CLASS" in own|own-edited) LAUNCHER_WRITE=true ;; free|stale) [ -n "$SHARED_BLOCKER" ] || LAUNCHER_WRITE=true ;; esac
+  case "$SKILL_CLASS" in own|own-edited) SKILL_WRITE=true ;; free|stale) [ -n "$SHARED_BLOCKER" ] || SKILL_WRITE=true ;; esac
+}
+# Why FILE (with class CLASS) is not written.
+shared_skip_reason() {
+  case "$2" in
+    foreign|unknown) global_foreign_advice "$1" ;;
+    *) printf 'not creating %s: %s' "$1" "$(global_foreign_advice "$SHARED_BLOCKER")" ;;
+  esac
+}
+shared_plan
 
 echo
 if [ "${WA_MCP+x}" = x ]; then
@@ -430,13 +468,17 @@ substitute "$PKG_DIR/templates/whatsapp-watchdog.plist.template" "$HOME/Library/
 ok "Plists installed in ~/Library/LaunchAgents/"
 
 bold "Step 7/12: Configuring optional MCP support"
+shared_plan # again, right before writing
+if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_WRITE" = true ] && ! global_backup_if_edited "$MCP_LAUNCHER"; then
+  warn "Could not back up $MCP_LAUNCHER; leaving it as it is."
+  LAUNCHER_WRITE=false
+fi
 if [ "$MCP_ENABLED" = true ]; then
   mkdir -p "$HOME/.claude"
-  if [ "$LAUNCHER_FOREIGN" = true ]; then
-    warn "$(global_foreign_advice "$SHARED_OWNER_FILE")"
+  if [ "$LAUNCHER_WRITE" != true ]; then
+    warn "$(shared_skip_reason "$MCP_LAUNCHER" "$LAUNCHER_CLASS")"
     warn "  This install's MCP tools are not registered (one MCP name per Mac for now)."
   else
-    global_backup_if_edited "$MCP_LAUNCHER"
     substitute "$PKG_DIR/templates/whatsapp-mcp.sh.template" "$HOME/.claude/whatsapp-mcp.sh"
     chmod +x "$HOME/.claude/whatsapp-mcp.sh"
     ok "MCP launcher at ~/.claude/whatsapp-mcp.sh"
@@ -491,16 +533,17 @@ if [ -n "$PLUGIN_SKILL" ] && [ -z "${WA_FORCE_SKILL:-}" ]; then
   say "  standalone copy in ~/.claude/skills/ as well."
   # A stale hand-installed skill from a pre-plugin install would keep competing
   # with the plugin's, so retire it rather than leaving it to rot.
-  if [ -f "$HOME/.claude/skills/whatsapp-recovery/SKILL.md" ] && [ "$SKILL_FOREIGN" = false ]; then
+  if [ -f "$HOME/.claude/skills/whatsapp-recovery/SKILL.md" ] && [ "$SKILL_WRITE" = true ]; then
     mv "$HOME/.claude/skills/whatsapp-recovery/SKILL.md" \
        "$HOME/.claude/skills/whatsapp-recovery/SKILL.md.superseded-by-plugin" 2>/dev/null \
       && warn "Retired the older standalone skill (kept as SKILL.md.superseded-by-plugin)."
   fi
-elif [ "$SKILL_FOREIGN" = true ]; then
-  warn "$(global_foreign_advice "$SHARED_OWNER_FILE")"
+elif [ "$SKILL_WRITE" != true ]; then
+  warn "$(shared_skip_reason "$RECOVERY_SKILL" "$SKILL_CLASS")"
+elif ! global_backup_if_edited "$RECOVERY_SKILL"; then
+  warn "Could not back up $RECOVERY_SKILL; leaving it as it is."
 else
   mkdir -p "$HOME/.claude/skills/whatsapp-recovery"
-  global_backup_if_edited "$RECOVERY_SKILL"
   substitute "$PKG_DIR/templates/SKILL.md.template" "$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
   ok "Skill at ~/.claude/skills/whatsapp-recovery/"
 fi
@@ -508,10 +551,10 @@ fi
 # ── Register MCP in .mcp.json ────────────────────────────────────────────────
 
 bold "Step 9/12: Registering optional WhatsApp MCP server"
-if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_FOREIGN" = true ]; then
+if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_WRITE" != true ]; then
   # The 'whatsapp' entry would run the other install's launcher: tools in this
   # vault would read and send from the other account.
-  warn "Skipped MCP registration: the shared launcher belongs to another install."
+  warn "Skipped MCP registration: the shared launcher was not written by this install."
 elif [ "$MCP_ENABLED" = true ]; then
 MCP_JSON_VAULT="$VAULT_ROOT/.mcp.json"
 MCP_JSON_GLOBAL="$HOME/.mcp.json"
@@ -525,7 +568,8 @@ else
   echo '{"mcpServers":{}}' > "$TARGET_MCP_JSON"
 fi
 
-python3 - "$TARGET_MCP_JSON" "$HOME/.claude/whatsapp-mcp.sh" <<'PYEOF'
+MCP_REG_STATUS=0
+python3 - "$TARGET_MCP_JSON" "$HOME/.claude/whatsapp-mcp.sh" <<'PYEOF' || MCP_REG_STATUS=$?
 import json, sys
 path, launcher = sys.argv[1], sys.argv[2]
 try:
@@ -535,16 +579,19 @@ except (FileNotFoundError, json.JSONDecodeError):
     data = {}
 data.setdefault('mcpServers', {})
 current = data['mcpServers'].get('whatsapp')
-if current is not None and current.get('args') != [launcher]:
+if current is not None and (not isinstance(current, dict) or current.get('args') != [launcher]):
     # Someone else's 'whatsapp' server (another launcher or a hand-made entry).
-    print(f"WARNING: left the existing 'whatsapp' MCP entry in {path} as it is.", file=sys.stderr)
-    raise SystemExit(0)
+    raise SystemExit(3)
 data['mcpServers']['whatsapp'] = {'command': 'bash', 'args': [launcher]}
 with open(path, 'w', encoding='utf-8') as f:
     json.dump(data, f, indent=2)
     f.write('\n')
 PYEOF
-ok "MCP server 'whatsapp' registered in $TARGET_MCP_JSON"
+case "$MCP_REG_STATUS" in
+  0) ok "MCP server 'whatsapp' registered in $TARGET_MCP_JSON" ;;
+  3) warn "Left the existing 'whatsapp' MCP entry in $TARGET_MCP_JSON as it is (it runs something else); this install's MCP is not registered." ;;
+  *) err "Could not register the MCP server in $TARGET_MCP_JSON."; exit 1 ;;
+esac
 else
   ok "Skipped MCP registration."
 fi
