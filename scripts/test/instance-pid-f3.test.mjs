@@ -546,8 +546,7 @@ for (const form of Object.keys(LAUNCHER_FORMS)) {
       const before = sharedBytes(files)
       const r = runUpdate(f, ['--source', f.source])
       assert.equal(r.status, 0, r.stdout + r.stderr)
-      assert.match(r.stderr, /whatsapp-mcp\.sh belongs to the install at .*personal vault/)
-      assert.match(r.stderr, /whatsapp-recovery belongs to the install at .*personal vault/)
+      assert.match(r.stderr, /whatsapp-mcp\.sh belongs to the install at .*personal vault.*If that install is no longer used, delete the file/)
       assert.deepEqual(sharedBytes(files), before)
       // Meanwhile the personal install updates its launcher; the support
       // install's rollback must not bring back the old one.
@@ -580,7 +579,6 @@ test('R10 P1-1: installing a second install never replaces the first one\'s laun
     const out = r.stdout + r.stderr
     assert.match(out, /whatsapp-mcp\.sh belongs to the install at .*personal vault/)
     assert.match(out, /Skipped MCP registration/)
-    assert.match(out, /whatsapp-recovery belongs to the install at .*personal vault/)
     assert.deepEqual(sharedBytes(files), before)
     assert.ok(!fs.existsSync(path.join(f.home, 'vault', '.mcp.json')))
     // The install itself went through: its own plist and scripts are in place.
@@ -631,6 +629,225 @@ test('R10 P3-4: install.sh refuses when only the watchdog plist is foreign, and 
     assert.equal(unreadable.status, 1, unreadable.stdout + unreadable.stderr)
     assert.match(unreadable.stderr, /cannot be read/)
     assert.doesNotMatch(fs.readFileSync(f.log, 'utf8').replace(/^npm --version\n/gm, ''), /launchctl|npm|tmutil/)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+// ── R11: hand-edited shared files and rollback by current owner ──────────────
+const HAND_EDITED = {
+  'exec with a node path': (dir) => `#!/bin/bash\ncd "${dir}" && exec /opt/homebrew/bin/node mcp-server.mjs\n`,
+  'cd and exec on two lines': (dir) => `#!/bin/bash\ncd "${dir}"\nexec node mcp-server.mjs\n`,
+  'variable path': () => `#!/bin/bash\nV="$HOME/personal vault ⚙️/connectors/whatsapp"\ncd "$V" && exec node mcp-server.mjs\n`,
+}
+for (const [name, form] of Object.entries(HAND_EDITED)) {
+  test(`R11 P2-1: a hand-edited launcher of another install is left alone (${name})`, async () => {
+    const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+    const f = createUpdateFixture({ mcp: 'true' })
+    try {
+      const files = personalShared(f, '3.x')
+      const personal = path.join(f.home, 'personal vault ⚙️', 'connectors', 'whatsapp')
+      fs.writeFileSync(files.launcher, form(personal))
+      fs.writeFileSync(files.skill, '---\nname: whatsapp-recovery\n---\nRun the doctor of my personal account.\n')
+      const before = sharedBytes(files)
+      const r = runUpdate(f, ['--source', f.source])
+      assert.equal(r.status, 0, r.stdout + r.stderr)
+      assert.match(r.stderr, /cannot tell which install .*whatsapp-mcp\.sh belongs to.*Move or delete it/)
+      assert.deepEqual(sharedBytes(files), before)
+    } finally {
+      cleanupFixture(f)
+    }
+  })
+}
+
+test('R11 P2-1: this install\'s own hand-edited launcher is regenerated with a .bak copy', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const edited = `#!/bin/bash\ncd "${f.scriptsDir}"\nexec /opt/homebrew/bin/node mcp-server.mjs\n`
+    fs.writeFileSync(launcher, edited)
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(fs.readFileSync(launcher, 'utf8'), /^SCRIPTS_DIR="/m)
+    assert.equal(fs.readFileSync(`${launcher}.bak`, 'utf8'), edited)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R11 P2-2: rollback never removes or rewinds a shared file another install created or owns afterwards', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture() // MCP off: the snapshot has no launcher and no plugin skill
+  try {
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    assert.ok(!fs.existsSync(launcher))
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    // The personal install takes both shared files after the snapshot.
+    const files = personalShared(f, '3.x')
+    const later = sharedBytes(files)
+    const rb = runUpdate(f, ['--rollback'])
+    assert.equal(rb.status, 0, rb.stdout + rb.stderr)
+    assert.deepEqual(sharedBytes(files), later)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R11 P2-2: recovery of an interrupted update leaves a shared file another install owns now', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    // Kill the updater after it has written the new launcher (health wait).
+    f.env.WA_UPDATE_HEALTH_SECONDS = '30'
+    f.env.STUB_DAEMON_NEVER_START = '1'
+    const { spawn } = await import('node:child_process')
+    const child = spawn('/bin/bash', [f.installScript, '--source', f.source], { env: f.env, stdio: 'ignore', detached: true })
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    for (let i = 0; i < 200 && !/^SCRIPTS_DIR="/m.test(fs.existsSync(launcher) ? fs.readFileSync(launcher, 'utf8') : ''); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    assert.match(fs.readFileSync(launcher, 'utf8'), /^SCRIPTS_DIR="/m, 'updater never wrote the launcher')
+    process.kill(-child.pid, 'SIGKILL')
+    await new Promise((resolve) => child.once('exit', resolve))
+    // Meanwhile the personal install takes the shared files.
+    const files = personalShared(f, '3.x')
+    const later = sharedBytes(files)
+    f.env.WA_UPDATE_HEALTH_SECONDS = '2'
+    delete f.env.STUB_DAEMON_NEVER_START
+    const next = runUpdate(f, ['--rollback'])
+    assert.match(next.stdout + next.stderr, /interrupted transaction rolled back/)
+    assert.deepEqual(sharedBytes(files), later)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R11 P3-1: one shared file owned elsewhere protects the other, and an existing foreign MCP entry is kept', async () => {
+  const { createUpdateFixture, cleanupFixture, assertIsolatedDoubles } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const files = personalShared(f, '3.x')
+    fs.rmSync(files.launcher) // the personal install has the skill but MCP off
+    delete files.launcher
+    const before = sharedBytes(files)
+    f.env.WA_MCP = 'true'
+    f.env.REAL_NODE = process.execPath
+    fs.writeFileSync(path.join(f.stubBin, 'node'), '#!/bin/sh\nif [ "${1:-}" = sync.mjs ]; then printf "sync double\\n" >> "$STUB_LOG"; exit 0; fi\nexec "$REAL_NODE" "$@"\n', { mode: 0o755 })
+    assertIsolatedDoubles(f)
+    const r = spawnSync('/bin/bash', [path.join(SCRIPTS, '..', 'install.sh')], {
+      env: f.env, encoding: 'utf8', timeout: 60000,
+      input: [path.join(f.home, 'vault'), '', '', '', '', '', '', 'Y', '', '', ''].join('\n'),
+    })
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.ok(!fs.existsSync(path.join(f.home, '.claude', 'whatsapp-mcp.sh')), 'launcher must not be created')
+    assert.deepEqual(sharedBytes(files), before)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R11 P2-2: a failed update\'s own rollback leaves a shared file another install took meanwhile', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    const personal = path.join(f.home, 'personal vault ⚙️', 'connectors', 'whatsapp')
+    fs.mkdirSync(personal, { recursive: true })
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const takeover = LAUNCHER_FORMS['3.x'](personal)
+    // The health wait never sees the daemon; while it sleeps, the personal
+    // install rewrites the shared launcher. Then the update fails and rolls back.
+    f.env.STUB_DAEMON_NEVER_START = '1'
+    f.env.TAKEOVER_FILE = launcher
+    f.env.TAKEOVER_TEXT = takeover
+    fs.writeFileSync(path.join(f.stubBin, 'sleep'), '#!/bin/sh\nif grep -q "launchctl load" "$STUB_LOG" && grep -q "^SCRIPTS_DIR=" "$TAKEOVER_FILE" 2>/dev/null && ! grep -q "personal vault" "$TAKEOVER_FILE"; then printf "%s" "$TAKEOVER_TEXT" > "$TAKEOVER_FILE"; fi\nexit 0\n', { mode: 0o755 })
+    const r = runUpdate(f, ['--source', f.source])
+    assert.notEqual(r.status, 0, 'the update was meant to fail its health check')
+    assert.match(r.stderr, /restored the previous programs/)
+    assert.equal(fs.readFileSync(launcher, 'utf8'), takeover)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+async function installWithMcp(f) {
+  const { assertIsolatedDoubles } = await import('./lib/update-harness.mjs')
+  f.env.WA_MCP = 'true'
+  f.env.REAL_NODE = process.execPath
+  fs.writeFileSync(path.join(f.stubBin, 'node'), '#!/bin/sh\nif [ "${1:-}" = sync.mjs ]; then printf "sync double\\n" >> "$STUB_LOG"; exit 0; fi\nexec "$REAL_NODE" "$@"\n', { mode: 0o755 })
+  assertIsolatedDoubles(f)
+  return spawnSync('/bin/bash', [path.join(SCRIPTS, '..', 'install.sh')], {
+    env: f.env, encoding: 'utf8', timeout: 60000,
+    input: [path.join(f.home, 'vault'), '', '', '', '', '', '', 'Y', '', '', ''].join('\n'),
+  })
+}
+
+test('R11 P2-1: install.sh leaves a hand-edited launcher of another install alone', async () => {
+  const { createUpdateFixture, cleanupFixture } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const files = personalShared(f, '3.x')
+    const personal = path.join(f.home, 'personal vault ⚙️', 'connectors', 'whatsapp')
+    fs.writeFileSync(files.launcher, HAND_EDITED['cd and exec on two lines'](personal))
+    fs.writeFileSync(files.skill, '---\nname: whatsapp-recovery\n---\nhand written\n')
+    const before = sharedBytes(files)
+    const r = await installWithMcp(f)
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stdout + r.stderr, /cannot tell which install/)
+    assert.deepEqual(sharedBytes(files), before)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R11 P3-1: install.sh keeps an existing whatsapp MCP entry that runs something else', async () => {
+  const { createUpdateFixture, cleanupFixture } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture()
+  try {
+    const mcpJson = path.join(f.home, '.mcp.json')
+    const entry = `${JSON.stringify({ mcpServers: { whatsapp: { command: 'node', args: ['/somewhere/else/server.mjs'] } } }, null, 2)}\n`
+    fs.writeFileSync(mcpJson, entry)
+    const r = await installWithMcp(f)
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stdout + r.stderr, /left the existing 'whatsapp' MCP entry/)
+    assert.equal(fs.readFileSync(mcpJson, 'utf8'), entry)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R11 P3-1: update.sh with MCP on creates no launcher when another install owns the skill', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    const files = personalShared(f, '3.x')
+    fs.rmSync(files.launcher)
+    delete files.launcher
+    const before = sharedBytes(files)
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.ok(!fs.existsSync(path.join(f.home, '.claude', 'whatsapp-mcp.sh')), 'launcher must not be created')
+    assert.deepEqual(sharedBytes(files), before)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
+test('R11 P2-2: rollback leaves a hand-edited launcher another install wrote after the snapshot', async () => {
+  const { createUpdateFixture, cleanupFixture, runUpdate } = await import('./lib/update-harness.mjs')
+  const f = createUpdateFixture({ mcp: 'true' })
+  try {
+    const r = runUpdate(f, ['--source', f.source])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    const launcher = path.join(f.home, '.claude', 'whatsapp-mcp.sh')
+    const personal = path.join(f.home, 'personal vault ⚙️', 'connectors', 'whatsapp')
+    fs.mkdirSync(personal, { recursive: true })
+    const edited = HAND_EDITED['variable path']()
+    fs.writeFileSync(launcher, edited)
+    const rb = runUpdate(f, ['--rollback'])
+    assert.equal(rb.status, 0, rb.stdout + rb.stderr)
+    assert.equal(fs.readFileSync(launcher, 'utf8'), edited)
   } finally {
     cleanupFixture(f)
   }

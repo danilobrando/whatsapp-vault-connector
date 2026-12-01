@@ -69,7 +69,7 @@ export function createUpdateFixture({ mcp = 'false', installedBaileysVersion = '
   fs.writeFileSync(path.join(scriptsDir, 'node_modules/.keep'), 'original live node_modules\n')
   if (mcp === 'true') {
     fs.mkdirSync(path.join(home, '.claude'), { recursive: true })
-    fs.writeFileSync(path.join(home, '.claude/whatsapp-mcp.sh'), '# legacy MCP launcher\n')
+    fs.writeFileSync(path.join(home, '.claude/whatsapp-mcp.sh'), `# legacy MCP launcher (2.x form)\ncd "${scriptsDir}" && exec node mcp-server.mjs\n`)
     fs.writeFileSync(path.join(home, '.mcp.json'), `${JSON.stringify({ mcpServers: { other: { command: 'keep-me' }, whatsapp: { command: 'bash', args: [path.join(home, '.claude/whatsapp-mcp.sh')] } } })}\n`)
   }
 

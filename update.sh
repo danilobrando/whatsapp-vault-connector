@@ -109,19 +109,46 @@ for pat in (r"^SCRIPTS_DIR=\"([^\"$]+)\"", r"^cd \"([^\"$]+)\" && exec node", r"
         print(m.group(1)); break
 ' "$1" 2>/dev/null || true
 }
-# Exit 1 only if FILE names an existing folder other than DIR.
+# Exit 0 (foreign: do not write, restore or remove) unless FILE is absent,
+# names DIR, or names a folder that no longer exists. A file edited by hand so
+# that its folder cannot be read is foreign unless it mentions DIR literally.
 global_is_foreign() {
   local f="$1" dir="$2" owner
   [ -f "$f" ] || return 1
   owner="$(global_owner_dir "$f")"
-  [ -n "$owner" ] && [ -e "$owner" ] || return 1
+  if [ -z "$owner" ]; then
+    grep -qF -- "$dir" "$f" 2>/dev/null && return 1
+    return 0
+  fi
+  [ -e "$owner" ] || return 1
   if [ -e "$dir" ] && [ "$owner" -ef "$dir" ]; then return 1; fi
   return 0
+}
+# What to tell the person when a shared file is left alone.
+global_foreign_advice() {
+  local f="$1" owner
+  owner="$(global_owner_dir "$f")"
+  if [ -n "$owner" ]; then
+    printf '%s belongs to the install at %s; not replacing it. If that install is no longer used, delete the file and run again.' "$f" "$owner"
+  else
+    printf 'cannot tell which install %s belongs to (edited by hand?); not replacing it. Move or delete it, then run again.' "$f"
+  fi
+}
+# Keep a copy of a hand-edited file of this install before regenerating it.
+global_backup_if_edited() {
+  [ -f "$1" ] && [ -z "$(global_owner_dir "$1")" ] && cp -p "$1" "$1.bak" || true
 }
 MCP_LAUNCHER="$HOME/.claude/whatsapp-mcp.sh"
 RECOVERY_SKILL="$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
 LAUNCHER_FOREIGN=false; global_is_foreign "$MCP_LAUNCHER" "$SCRIPTS_DIR" && LAUNCHER_FOREIGN=true
 SKILL_FOREIGN=false; global_is_foreign "$RECOVERY_SKILL" "$SCRIPTS_DIR" && SKILL_FOREIGN=true
+# The launcher and the skill go together: if another install owns either one,
+# this install creates and registers neither (its MCP entry would be visible
+# from the other install's sessions).
+if [ "$LAUNCHER_FOREIGN" = true ] || [ "$SKILL_FOREIGN" = true ]; then
+  SHARED_OWNER_FILE="$MCP_LAUNCHER"; [ "$LAUNCHER_FOREIGN" = true ] || SHARED_OWNER_FILE="$RECOVERY_SKILL"
+  LAUNCHER_FOREIGN=true; SKILL_FOREIGN=true
+fi
 
 # A mkdir lock is shared by updates, rollback and credential restoration.
 # exec preserves the PID; only that owner may reuse the lock on re-exec.
@@ -185,6 +212,21 @@ import json, os, pathlib, shutil, subprocess, sys
 root = pathlib.Path(sys.argv[1])
 stale_owners = set(sys.argv[2].splitlines())
 plists = sys.argv[3:]
+import re as _re
+_SHARED = ('/.claude/whatsapp-mcp.sh', '/.claude/skills/whatsapp-recovery/SKILL.md')
+_OWNER = (r'^SCRIPTS_DIR="([^"$]+)"', r'^cd "([^"$]+)" && exec node', r'python3 "([^"]+)/wa-fix\.py"')
+def shared_not_ours(target, scripts):
+    """A shared ~/.claude file another install owns NOW (same rule as global_is_foreign)."""
+    if not str(target).endswith(_SHARED) or not target.is_file(): return False
+    try: text = target.read_text(encoding='utf-8', errors='replace')
+    except OSError: return True
+    for pat in _OWNER:
+        m = _re.search(pat, text, _re.M)
+        if m:
+            if not os.path.exists(m.group(1)): return False
+            try: return not os.path.samefile(m.group(1), scripts)
+            except OSError: return True
+    return str(scripts) not in text
 def exists(p): return p.exists() or p.is_symlink()
 def remove(p):
     if p.is_dir() and not p.is_symlink(): shutil.rmtree(p)
@@ -254,6 +296,7 @@ for txn in sorted(root.glob('.update-txn.*')):
                 elif exists(target): remove(target)
         for i, entry in enumerate(recovery['entries']):
             target = pathlib.Path(entry['path'])
+            if shared_not_ours(target, root): continue
             staged = target.with_name(f'.{target.name}.interrupted-restore-{owner}')
             if exists(staged): remove(staged)
             if entry['existed']:
@@ -441,6 +484,22 @@ prepared.mkdir(parents=True)
 current.mkdir()
 entries = manifest['entries']
 
+import re as _re
+_SHARED = ('/.claude/whatsapp-mcp.sh', '/.claude/skills/whatsapp-recovery/SKILL.md')
+_OWNER = (r'^SCRIPTS_DIR="([^"$]+)"', r'^cd "([^"$]+)" && exec node', r'python3 "([^"]+)/wa-fix\.py"')
+def shared_not_ours(target, scripts):
+    """A shared ~/.claude file another install owns NOW (same rule as global_is_foreign)."""
+    if not str(target).endswith(_SHARED) or not target.is_file(): return False
+    try: text = target.read_text(encoding='utf-8', errors='replace')
+    except OSError: return True
+    for pat in _OWNER:
+        m = _re.search(pat, text, _re.M)
+        if m:
+            if not os.path.exists(m.group(1)): return False
+            try: return not os.path.samefile(m.group(1), scripts)
+            except OSError: return True
+    return str(scripts) not in text
+
 def copy_any(src, dst):
     if src.is_dir() and not src.is_symlink():
         shutil.copytree(src, dst, symlinks=True)
@@ -491,6 +550,7 @@ try:
     for i, entry in enumerate(entries):
         target = pathlib.Path(entry['path'])
         if not target.is_absolute(): raise RuntimeError(f"unsafe rollback path: {target}")
+        if shared_not_ours(target, scripts): continue
         target.parent.mkdir(parents=True, exist_ok=True)
         saved = snapshot / 'backup' / str(i)
         staged = target.parent / f".{target.name}.update-rollback-new-{os.getpid()}-{i}"
@@ -808,6 +868,10 @@ cleanup() {
 
 restore_one() {
   local index="$1" target="${PATHS[$1]}" saved="$TXN_DIR/backup/$1"
+  # A shared ~/.claude file that another install owns NOW is left alone.
+  case "$target" in
+    "$MCP_LAUNCHER"|"$RECOVERY_SKILL") global_is_foreign "$target" "$SCRIPTS_DIR" && return 0 ;;
+  esac
   if grep -qx "$index" "$EXISTED"; then
     local staged="${target}.update-restore-$$-$index" old="$TXN_DIR/trash/restore-$index"
     mkdir -p "$(dirname "$target")"
@@ -1072,9 +1136,10 @@ atomic_copy "$TXN_DIR/daemon.plist" "$DAEMON_PLIST"
 atomic_copy "$TXN_DIR/watchdog.plist" "$WATCHDOG_PLIST"
 
 if [ "$MCP_ENABLED" = true ] && [ "$LAUNCHER_FOREIGN" = true ]; then
-  echo "update: ~/.claude/whatsapp-mcp.sh belongs to the install at $(global_owner_dir "$MCP_LAUNCHER"); not replacing it." >&2
+  echo "update: $(global_foreign_advice "$SHARED_OWNER_FILE")" >&2
 elif [ "$MCP_ENABLED" = true ]; then
   mkdir -p "$HOME/.claude"
+  global_backup_if_edited "$MCP_LAUNCHER"
   substitute "$SCRIPTS_DIR/templates/whatsapp-mcp.sh.template" "$TXN_DIR/whatsapp-mcp.sh"
   chmod +x "$TXN_DIR/whatsapp-mcp.sh"
   atomic_copy "$TXN_DIR/whatsapp-mcp.sh" "$HOME/.claude/whatsapp-mcp.sh"
@@ -1095,9 +1160,10 @@ PYEOF
 )"
 fi
 if [ "$SKILL_FOREIGN" = true ]; then
-  echo "update: ~/.claude/skills/whatsapp-recovery belongs to the install at $(global_owner_dir "$RECOVERY_SKILL"); not replacing it." >&2
+  [ "$LAUNCHER_FOREIGN" = true ] && [ "$MCP_ENABLED" = true ] || echo "update: $(global_foreign_advice "$SHARED_OWNER_FILE")" >&2
 elif [ -z "$PLUGIN_SKILL" ] || [ -n "${WA_FORCE_SKILL:-}" ]; then
   mkdir -p "$HOME/.claude/skills/whatsapp-recovery"
+  global_backup_if_edited "$RECOVERY_SKILL"
   substitute "$SCRIPTS_DIR/templates/SKILL.md.template" "$TXN_DIR/recovery-skill.md"
   atomic_copy "$TXN_DIR/recovery-skill.md" "$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
 fi

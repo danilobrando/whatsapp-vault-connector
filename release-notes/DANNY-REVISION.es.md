@@ -322,3 +322,43 @@ La revisión de `02209ec` cerró los dos P2 y encontró un P1 que ya venía de a
 No se probó nada en vivo. Las huellas de Danny no cambiaron (daemon 5048).
 
 **Soporte:** con el HOME real solo se puede instalar o actualizar con este código, y aun así quedaría sin MCP ni skill propias. Hasta `--instance`, conviene seguir usando el HOME aparte del ensayo.
+
+## Ronda 12: los dos P2 de la revisión de R11, 30-nov
+
+La revisión de `f0a87d9` dio «lista con cambios», sin P1.
+
+| Hallazgo | Corrección |
+|---|---|
+| P2-1: un lanzador o una skill editados a mano (sin forma reconocible) se reemplazaban | Se invirtió el criterio. Solo se escribe si el archivo no existe, si nombra esta carpeta o si su carpeta ya no existe. Un archivo sin forma reconocible se respeta, salvo que mencione literalmente esta carpeta; en ese caso se regenera dejando `.bak`. El aviso pide moverlo o borrarlo y repetir. |
+| P2-2: el rollback restauraba o borraba sin mirar al dueño actual | La misma regla se evalúa al restaurar, en los tres caminos: el `restore_one` de una actualización fallida, `--rollback` y la recuperación de una transacción interrumpida. Un archivo compartido que ahora es ajeno no se restaura ni se borra. |
+
+**P3 cerrados:**
+- P3-1: si el lanzador o la skill son ajenos, no se crea ni se registra ninguno de los dos; y `install.sh` no pisa una entrada `whatsapp` de `.mcp.json` que ejecute otra cosa.
+- P3-2: el aviso dice «si esa instalación ya no se usa, borra el archivo y repite».
+- P3-3: casos con prueba nueva.
+
+El lanzador falso del arnés (`# legacy MCP launcher`, sin forma) pasó a la forma real 2.x. Con el criterio nuevo se habría tratado como ajeno.
+
+**Pruebas nuevas (12), todas en un HOME temporal con dos instalaciones:**
+- tres ediciones a mano (`exec /ruta/node`, `cd` y `exec` en dos líneas, ruta en variable), por `update.sh` y por `install.sh`;
+- el archivo propio editado se regenera con `.bak`;
+- `--rollback` tras otra instalación que creó los archivos, o escribió uno sin forma;
+- recuperación de una actualización matada con `SIGKILL`;
+- rollback de una actualización que falla mientras otra instalación toma el lanzador;
+- skill ajena sin lanzador, por `install.sh` y `update.sh`;
+- entrada `whatsapp` ajena en `.mcp.json`.
+
+**Mutantes, todos en rojo:**
+- criterio viejo, en `update.sh` y en `install.sh`;
+- sin `.bak`;
+- `--rollback`, recuperación y `restore_one` sin mirar al dueño;
+- lanzador y skill sin combinar, en los dos;
+- pisar la entrada MCP;
+- regla de Python que tome lo no reconocido como propio.
+- H8 y H10 sobrevivieron al principio y se les agregó prueba.
+
+**Suites:** Mac 127/127 y Windows 25/25. ZIP Mac `d0e37fb6…97a3`; el de Windows no cambia.
+
+**En la Mac**, con una comprobación que solo lee: el lanzador y la skill de Danny dan «propio» para su carpeta y «ajeno» para Soporte. Nada en vivo. Huellas de Danny iguales (daemon 5048).
+
+**Para 3.1.1:** P3-1 de R10 (discos sin montar, carpetas inaccesibles y symlinks rotos) y la ficha `--instance`.

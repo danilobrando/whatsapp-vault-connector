@@ -75,7 +75,7 @@ test('a pre-3.1.0 install with its old launcher keeps the former MCP choice', ()
   try {
     fs.rmSync(path.join(f.scriptsDir, '.mcp-enabled'))
     fs.mkdirSync(path.join(f.home, '.claude'), { recursive: true })
-    fs.writeFileSync(path.join(f.home, '.claude/whatsapp-mcp.sh'), '# legacy MCP launcher\n')
+    fs.writeFileSync(path.join(f.home, '.claude/whatsapp-mcp.sh'), `# legacy MCP launcher (2.x form)\ncd "${f.scriptsDir}" && exec node mcp-server.mjs\n`)
     const result = runUpdate(f, ['--source', f.source])
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
     assert.equal(fs.readFileSync(path.join(f.scriptsDir, '.mcp-enabled'), 'utf8'), 'true\n')

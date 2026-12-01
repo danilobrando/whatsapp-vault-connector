@@ -172,19 +172,46 @@ for pat in (r"^SCRIPTS_DIR=\"([^\"$]+)\"", r"^cd \"([^\"$]+)\" && exec node", r"
         print(m.group(1)); break
 ' "$1" 2>/dev/null || true
 }
-# Exit 1 only if FILE names an existing folder other than DIR.
+# Exit 0 (foreign: do not write, restore or remove) unless FILE is absent,
+# names DIR, or names a folder that no longer exists. A file edited by hand so
+# that its folder cannot be read is foreign unless it mentions DIR literally.
 global_is_foreign() {
   local f="$1" dir="$2" owner
   [ -f "$f" ] || return 1
   owner="$(global_owner_dir "$f")"
-  [ -n "$owner" ] && [ -e "$owner" ] || return 1
+  if [ -z "$owner" ]; then
+    grep -qF -- "$dir" "$f" 2>/dev/null && return 1
+    return 0
+  fi
+  [ -e "$owner" ] || return 1
   if [ -e "$dir" ] && [ "$owner" -ef "$dir" ]; then return 1; fi
   return 0
+}
+# What to tell the person when a shared file is left alone.
+global_foreign_advice() {
+  local f="$1" owner
+  owner="$(global_owner_dir "$f")"
+  if [ -n "$owner" ]; then
+    printf '%s belongs to the install at %s; not replacing it. If that install is no longer used, delete the file and run again.' "$f" "$owner"
+  else
+    printf 'cannot tell which install %s belongs to (edited by hand?); not replacing it. Move or delete it, then run again.' "$f"
+  fi
+}
+# Keep a copy of a hand-edited file of this install before regenerating it.
+global_backup_if_edited() {
+  [ -f "$1" ] && [ -z "$(global_owner_dir "$1")" ] && cp -p "$1" "$1.bak" || true
 }
 MCP_LAUNCHER="$HOME/.claude/whatsapp-mcp.sh"
 RECOVERY_SKILL="$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
 LAUNCHER_FOREIGN=false; global_is_foreign "$MCP_LAUNCHER" "$SCRIPTS_DIR" && LAUNCHER_FOREIGN=true
 SKILL_FOREIGN=false; global_is_foreign "$RECOVERY_SKILL" "$SCRIPTS_DIR" && SKILL_FOREIGN=true
+# The launcher and the skill go together: if another install owns either one,
+# this install creates and registers neither (its MCP entry would be visible
+# from the other install's sessions).
+if [ "$LAUNCHER_FOREIGN" = true ] || [ "$SKILL_FOREIGN" = true ]; then
+  SHARED_OWNER_FILE="$MCP_LAUNCHER"; [ "$LAUNCHER_FOREIGN" = true ] || SHARED_OWNER_FILE="$RECOVERY_SKILL"
+  LAUNCHER_FOREIGN=true; SKILL_FOREIGN=true
+fi
 
 echo
 if [ "${WA_MCP+x}" = x ]; then
@@ -406,9 +433,10 @@ bold "Step 7/12: Configuring optional MCP support"
 if [ "$MCP_ENABLED" = true ]; then
   mkdir -p "$HOME/.claude"
   if [ "$LAUNCHER_FOREIGN" = true ]; then
-    warn "~/.claude/whatsapp-mcp.sh belongs to the install at $(global_owner_dir "$MCP_LAUNCHER"); not replacing it."
+    warn "$(global_foreign_advice "$SHARED_OWNER_FILE")"
     warn "  This install's MCP tools are not registered (one MCP name per Mac for now)."
   else
+    global_backup_if_edited "$MCP_LAUNCHER"
     substitute "$PKG_DIR/templates/whatsapp-mcp.sh.template" "$HOME/.claude/whatsapp-mcp.sh"
     chmod +x "$HOME/.claude/whatsapp-mcp.sh"
     ok "MCP launcher at ~/.claude/whatsapp-mcp.sh"
@@ -469,9 +497,10 @@ if [ -n "$PLUGIN_SKILL" ] && [ -z "${WA_FORCE_SKILL:-}" ]; then
       && warn "Retired the older standalone skill (kept as SKILL.md.superseded-by-plugin)."
   fi
 elif [ "$SKILL_FOREIGN" = true ]; then
-  warn "~/.claude/skills/whatsapp-recovery belongs to the install at $(global_owner_dir "$RECOVERY_SKILL"); not replacing it."
+  warn "$(global_foreign_advice "$SHARED_OWNER_FILE")"
 else
   mkdir -p "$HOME/.claude/skills/whatsapp-recovery"
+  global_backup_if_edited "$RECOVERY_SKILL"
   substitute "$PKG_DIR/templates/SKILL.md.template" "$HOME/.claude/skills/whatsapp-recovery/SKILL.md"
   ok "Skill at ~/.claude/skills/whatsapp-recovery/"
 fi
@@ -505,6 +534,11 @@ try:
 except (FileNotFoundError, json.JSONDecodeError):
     data = {}
 data.setdefault('mcpServers', {})
+current = data['mcpServers'].get('whatsapp')
+if current is not None and current.get('args') != [launcher]:
+    # Someone else's 'whatsapp' server (another launcher or a hand-made entry).
+    print(f"WARNING: left the existing 'whatsapp' MCP entry in {path} as it is.", file=sys.stderr)
+    raise SystemExit(0)
 data['mcpServers']['whatsapp'] = {'command': 'bash', 'args': [launcher]}
 with open(path, 'w', encoding='utf-8') as f:
     json.dump(data, f, indent=2)
