@@ -69,11 +69,36 @@ for (const file of COPIES) {
     assert.equal(fetched, false)
   })
 
-  test(`${file}: an invalid WA_WEB_VERSION is reported and the live revision is used`, async () => {
+  test(`${file}: a malformed WA_WEB_VERSION is reported and the live revision is used`, async () => {
     const resolve = await load(file)
-    const r = await resolve({ env: { WA_WEB_VERSION: '2.3000' }, fetchImpl: answer(SW_JS), fetchLatest })
-    assert.equal(r.source, 'web.whatsapp.com')
-    assert.match(r.note, /WA_WEB_VERSION ignored/)
+    // R16 P2-1: Number('') is 0 and Number() takes hex and exponents.
+    for (const bad of ['2.3000', '2.3000.', '..', ',,', '2..5', '0x2.0xbb8.1', '2.3000.1e3', '2.3000.99999999999', '2.3000.0', '-2.3000.1', '2.3000.1.4']) {
+      const r = await resolve({ env: { WA_WEB_VERSION: bad }, fetchImpl: answer(SW_JS), fetchLatest })
+      assert.equal(r.source, 'web.whatsapp.com', bad)
+      assert.deepEqual(r.version, [2, 3000, 1056616254], bad)
+      assert.match(r.note, /WA_WEB_VERSION ignored/, bad)
+    }
+    // ...and with web.whatsapp.com down too, Baileys' version, never the bad value.
+    const r = await resolve({ env: { WA_WEB_VERSION: '2.3000.' }, fetchImpl: answer('', 503), fetchLatest })
+    assert.deepEqual(r.version, OLD)
+    assert.equal(r.source, 'baileys')
+  })
+
+  test(`${file}: an implausible or oversized client_revision is not trusted; redirects are refused`, async () => {
+    const resolve = await load(file)
+    for (const body of [
+      SW_JS.replace('1056616254,\\"client', '0,\\"client').replace('client_revision\\":1056616254', 'client_revision\\":0'),
+      SW_JS.replace('client_revision\\":1056616254', 'client_revision\\":1'),
+      SW_JS.replace('client_revision\\":1056616254', 'client_revision\\":99999999999999999999999'),
+      SW_JS + ' '.repeat(1000001),
+    ]) {
+      const r = await resolve({ env: {}, fetchImpl: answer(body), fetchLatest })
+      assert.deepEqual(r.version, OLD, body.slice(0, 120))
+      assert.equal(r.source, 'baileys')
+    }
+    let init
+    await resolve({ env: {}, fetchImpl: async (url, i) => { init = i; return { ok: true, status: 200, text: async () => SW_JS } }, fetchLatest })
+    assert.equal(init.redirect, 'error')
   })
 
   test(`${file}: a silent web.whatsapp.com is cut at the time limit and Baileys is used`, async () => {
@@ -91,7 +116,7 @@ for (const file of COPIES) {
     const resolve = await load(file)
     for (const [fetchImpl, expect] of [
       [answer('', 503), /answered 503/],
-      [answer('<html>no revision here</html>'), /without a client_revision/],
+      [answer('<html>no revision here</html>'), /without a usable client_revision/],
       [async () => { throw new Error('ENOTFOUND') }, /unreachable: ENOTFOUND/],
       [null, /^$/], // no fetch available (undefined would mean the real one)
     ]) {

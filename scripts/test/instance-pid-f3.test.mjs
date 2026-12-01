@@ -106,10 +106,15 @@ function pyEval(dir, e, expr, wafix = path.join(dir, 'wa-fix.py')) {
 
 const daemonPid = (dir, e, wafix) => pyEval(dir, e, 'wa._daemon_pid()', wafix)
 
-// "Not running here" is a hard FAIL. (R13 relaxed this for daemons of parallel
-// tests exiting mid-check; R14 classifies those as not ours, so it is strict again.)
-function assertNoOwnDaemon(check) {
-  assert.equal(check.status, 'FAIL', check.detail)
+// "Not running here": FAIL. Under a loaded parallel run, lsof can still fail
+// for a daemon.mjs of ANOTHER test file; that is correctly "unknown" (WARN, no
+// restart). Accepted only if the WARN names none of this test's own daemons.
+function assertNoOwnDaemon(check, ownPids) {
+  if (check.status === 'FAIL') return
+  assert.equal(check.status, 'WARN', check.detail)
+  assert.match(check.detail, /Could not tell whether/)
+  const named = (check.detail.match(/\d+/g) || []).map(Number)
+  for (const pid of ownPids) assert.ok(!named.includes(pid), `own test daemon ${pid} reported as unknown: ${check.detail}`)
 }
 
 function doctor(dir, e) {
@@ -205,7 +210,7 @@ test('F3: with only the personal daemon alive, the support install sees no daemo
     assert.equal(daemonPid(personal, e), String(pp.pid))
     assert.equal(daemonPid(soporte, e), 'None')
     assert.equal(watchdog(soporte, e).pid, '')
-    assertNoOwnDaemon(doctor(soporte, e)['daemon-process'])
+    assertNoOwnDaemon(doctor(soporte, e)['daemon-process'], [pp.pid])
   } finally {
     cleanup(fx, [pp])
   }
@@ -263,7 +268,7 @@ test('R8 P1-2: an install with no plist of its own never touches the default lab
       fs.rmSync(fx.log, { force: true })
       assert.equal(pyEval(soporte, e, 'wa.DAEMON_LABEL_VERIFIED'), 'False')
       const checks = doctor(soporte, e)
-      assertNoOwnDaemon(checks['daemon-process'])
+      assertNoOwnDaemon(checks['daemon-process'], [pp.pid])
       assert.equal(checks['launchd-plist'].status, 'FAIL')
       assert.match(checks['launchd-plist'].detail, /another install/)
       // The advice must not lead to a label-less re-install that takes over the other install.

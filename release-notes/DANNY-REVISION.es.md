@@ -489,3 +489,16 @@ La revisión de `73f2ceb` dio «lista con cambios», sin P1. El P2 venía de R14
 **Suites:** Mac 145/145 dos veces y Windows 25/25. ZIP Mac `99304438…f139`; el de Windows no cambia. El lanzador y la skill de Danny dan `own` para su carpeta y `foreign` para Soporte. Nada en vivo y daemon 5048.
 
 **Huellas:** `~/.claude/settings.json` cambió a las 20:38, durante esta ronda, pero no por ella. Ninguna prueba usa el HOME real. El archivo no contiene rutas de prueba y su única línea de WhatsApp, el gancho de Danny, está intacta. Es configuración general de Claude que escriben la app y otras sesiones. No se movió la línea base.
+
+## Rondas 16 y 17: versión web vigente (caída del 30-nov a las 19:14)
+
+- **R16** (`a410771`, `7c2dab0`): el daemon, `sync.mjs` y el adaptador de Windows anuncian `WA_WEB_VERSION`; si no, la revisión de web.whatsapp.com; si no, la de Baileys. Registran cuál usaron. Ensayo en vivo en Soporte: reconectó sin QR. El detalle está en `ACTA-ENSAYO-SOPORTE-R16.md`.
+- **Revisión de R16:** parche de la 2.12.1 «lista»; 3.1.0 «lista con cambios» por 1 P2.
+- **R17:**
+  - P2: `WA_WEB_VERSION` solo se acepta como tres grupos de dígitos decimales, con la revisión entre 1 y 2³²−1. Valores como `2.3000.`, `..`, `2..5`, hexadecimales, exponentes o números enormes se ignoran con una nota, y se cae a web.whatsapp.com y luego a Baileys.
+  - P3-1: la revisión leída debe estar entre 10⁹ y 2³²−1.
+  - P3-2: no se siguen redirecciones y una página de más de 1 MB no se usa.
+- **Para 3.1.1:** P3-3 (`send.mjs`, `send-document.mjs` y `download_wa_photo.mjs` sueltos siguen con la versión de Baileys) y P3-4 (tope de tiempo a la caída a Baileys).
+- **Pruebas:** 23 del resolvedor, sin red. Los mutantes dan rojo: parseo viejo, revisión sin rango, redirecciones seguidas y sin tope de tamaño.
+- **Una prueba inestable:** las dos aserciones de R8 aceptan de nuevo el WARN «Could not tell whether», pero solo si no nombra ningún daemon de la propia prueba. Con la suite en paralelo y la Mac cargada, `lsof` puede fallar en el `daemon.mjs` de otro archivo de pruebas; eso es «desconocido» y no reinicia nada. Pasó una vez en rojo y después 168/168.
+- **Suites:** Mac 168/168 y Windows 25/25. ZIP Mac `eb4ecbf5…51ea1`, Windows `738c9c7b…adbe3`.

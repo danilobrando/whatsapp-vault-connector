@@ -129,10 +129,14 @@ async function mapMessage(sock, msg, contacts, senderName, baileys) {
 // serves now (bounded by WA_WEB_VERSION_TIMEOUT_MS, default 5 s), then Baileys.
 async function resolveWaWebVersion({ env = process.env, fetchImpl = globalThis.fetch, fetchLatest } = {}) {
   let note = ''
+  const MAX_PART = 2 ** 32 - 1
   const manual = String(env.WA_WEB_VERSION || '').trim()
   if (manual) {
-    const parts = manual.split(/[.,]/).map((p) => Number(p.trim()))
-    if (parts.length === 3 && parts.every((n) => Number.isSafeInteger(n) && n >= 0)) {
+    // Only three groups of decimal digits: Number('') is 0 and Number() also
+    // takes hex and exponents, so '2.3000.' would announce 2.3000.0 (405 forever).
+    const m = /^(\d{1,10})[.,](\d{1,10})[.,](\d{1,10})$/.exec(manual)
+    const parts = m ? m.slice(1).map(Number) : []
+    if (parts.length === 3 && parts.every((n) => n <= MAX_PART) && parts[2] >= 1) {
       return { version: parts, source: 'WA_WEB_VERSION' }
     }
     note = `WA_WEB_VERSION ignored (expected three numbers like 2.3000.<revision>): ${manual}`
@@ -144,6 +148,7 @@ async function resolveWaWebVersion({ env = process.env, fetchImpl = globalThis.f
     try {
       const res = await fetchImpl('https://web.whatsapp.com/sw.js', {
         signal: ctrl.signal,
+        redirect: 'error',
         // A browser user agent alone gets 400 (seen 2026-11-30); the fetch
         // metadata a browser sends for its service worker gets the page.
         headers: {
@@ -156,9 +161,12 @@ async function resolveWaWebVersion({ env = process.env, fetchImpl = globalThis.f
         },
       })
       if (res && res.ok) {
-        const m = /\\?"client_revision\\?"\s*:\s*(\d+)/.exec(await res.text())
-        if (m) return { version: [2, 3000, Number(m[1])], source: 'web.whatsapp.com', note }
-        note = (note ? `${note}; ` : '') + 'web.whatsapp.com answered without a client_revision'
+        const body = await res.text()
+        const m = body.length <= 1000000 ? /\\?"client_revision\\?"\s*:\s*(\d{1,10})\b/.exec(body) : null
+        const revision = m ? Number(m[1]) : 0
+        // A real revision is a 10-digit number today; anything far off is not trusted.
+        if (revision >= 1e9 && revision <= MAX_PART) return { version: [2, 3000, revision], source: 'web.whatsapp.com', note }
+        note = (note ? `${note}; ` : '') + (m ? `web.whatsapp.com served an implausible client_revision ${m[1]}` : 'web.whatsapp.com answered without a usable client_revision')
       } else {
         note = (note ? `${note}; ` : '') + `web.whatsapp.com answered ${res ? res.status : 'nothing'}`
       }
