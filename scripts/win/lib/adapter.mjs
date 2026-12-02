@@ -136,6 +136,7 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
   let count = 0
   let forcedFlushes = 0
   let active = true
+  let stopped = false
   let tick = null
   const originalEmit = sock.ev.emit
   sock.ev.emit = function (name, value) {
@@ -175,7 +176,7 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
   // A missing hook must never keep the connector from connecting.
   sock.ws?.on?.('CB:status', onStatus)
   const open = () => {
-    if (!active || tick) return
+    if (!active || stopped || tick) return
     sync()
     tick = timers.setInterval(() => {
       if (!active || !sync()) return
@@ -183,15 +184,22 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
     }, Math.min(1000, Math.max(100, Math.floor(cap / 4))))
   }
   const close = () => {
-    if (!active) return
+    if (!active || stopped) return
+    stopped = true
     if (tick) timers.clearInterval(tick)
     tick = null
+    sock.ws?.off?.('CB:status', onStatus)
+    flush()
+  }
+  const dispose = () => {
+    if (!active) return
+    close()
     flush()
     active = false
     sock.ws?.off?.('CB:status', onStatus)
     sock.ev.emit = originalEmit
   }
-  return { open, flush, close, health: () => ({ secondsBuffered: active && sync() ? Math.floor((Date.now() - started) / 1000) : 0, forcedFlushes }) }
+  return { open, flush, close, dispose, health: () => ({ secondsBuffered: active && sync() ? Math.floor((Date.now() - started) / 1000) : 0, forcedFlushes }) }
 }
 // <<< offline-buffer
 
@@ -294,13 +302,17 @@ export async function createAdapter({ paths, tz = 'America/Bogota', env = proces
     })
     // A full first-link history may take longer than the daemon's cap. The
     // adapter's fetch window ends at 30 s, so guard only subsequent sockets.
-    const guard = protectOfflineBuffer(sock, { env })
+    const requestedCap = Number(env.WA_OFFLINE_BUFFER_MAX_SECONDS)
+    const captureCap = Number.isInteger(requestedCap) && requestedCap > 0
+      ? Math.min(requestedCap, 20) : 8
+    const guard = protectOfflineBuffer(sock, { env: { ...env, WA_OFFLINE_BUFFER_MAX_SECONDS: String(captureCap) } })
+    sock.offlineBufferGuard = guard
     sock.ev.on('connection.update', ({ connection }) => {
       if (connection === 'open' && linkedAtCreation) guard.open()
       if (connection === 'close') guard.close()
     })
     const end = sock.end.bind(sock)
-    sock.end = (...args) => { guard.close(); return end(...args) }
+    sock.end = (...args) => { guard.close(); guard.dispose(); return end(...args) }
     sock.ev.on('creds.update', auth.saveCreds)
     if (onEvent) onEvent(sock)
     return sock
@@ -467,7 +479,11 @@ export async function createAdapter({ paths, tz = 'America/Bogota', env = proces
             clearTimeout(timeout)
             fn(value)
           }
-          const timeout = setTimeout(() => finish(reject, tagged('no-net', 'Timed out waiting for WhatsApp')), 30000)
+          const timeout = setTimeout(() => {
+            sock.offlineBufferGuard?.flush()
+            if (chats.size) finish(resolve)
+            else finish(reject, tagged('no-net', 'Timed out waiting for WhatsApp'))
+          }, 30000)
           const finishAfterHistory = () => {
             clearTimeout(historyTimer)
             historyTimer = setTimeout(() => {
@@ -487,7 +503,8 @@ export async function createAdapter({ paths, tz = 'America/Bogota', env = proces
             }
           })
         })
-        if (!opened) throw tagged('no-net', 'WhatsApp never opened a connection')
+        if (!opened && !chats.size) throw tagged('no-net', 'WhatsApp never opened a connection')
+        sock.offlineBufferGuard?.flush()
         return await toModel(sock, contacts, chats, chatMeta, allow)
       } catch (err) {
         throw assertNetwork(err)
@@ -511,7 +528,11 @@ export async function createAdapter({ paths, tz = 'America/Bogota', env = proces
             clearTimeout(timeout)
             fn(value)
           }
-          const timeout = setTimeout(() => finish(reject, tagged('no-net', 'Timed out waiting for WhatsApp')), 30000)
+          const timeout = setTimeout(() => {
+            sock.offlineBufferGuard?.flush()
+            if (chats.size) finish(resolve)
+            else finish(reject, tagged('no-net', 'Timed out waiting for WhatsApp'))
+          }, 30000)
           sock.ev.on('messaging-history.set', () => {
             clearTimeout(historyTimer)
             historyTimer = setTimeout(() => { if (opened) finish(resolve) }, 3000)
@@ -528,7 +549,8 @@ export async function createAdapter({ paths, tz = 'America/Bogota', env = proces
             }
           })
         })
-        if (!opened) throw tagged('no-net', 'WhatsApp never opened a connection')
+        if (!opened && !chats.size) throw tagged('no-net', 'WhatsApp never opened a connection')
+        sock.offlineBufferGuard?.flush()
         return toInventory(contacts, chats, chatMeta)
       } catch (err) {
         throw assertNetwork(err)

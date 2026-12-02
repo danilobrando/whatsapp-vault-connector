@@ -216,6 +216,9 @@ const logger = pino({
 
 let sock = null
 let offlineGuard = null
+const retiringSockets = new Map()
+let offlineNodesSeen = 0
+let lastOfflineProgressAt = null
 let forcedFlushesTotal = 0
 let connected = false
 let contacts = {}
@@ -710,7 +713,7 @@ function loadState() {
   if (fs.existsSync(STATE_FILE)) {
     try {
       const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))
-      processedIds = new Map(Object.entries(raw.processedIds || {}))
+      processedIds = new Map(Object.entries(raw.processedIds || {}).map(([jid, ids]) => [jid, Array.isArray(ids) ? ids.slice(-2000) : []]))
       // Restore the inbound signal across restarts. Without this the silence
       // clock resets every time the watchdog kickstarts the daemon, and a
       // detector with an 18h threshold could never reach 18h.
@@ -743,7 +746,7 @@ function loadState() {
 function saveState() {
   const obj = {}
   for (const [jid, ids] of processedIds) {
-    obj[jid] = ids.slice(-200)
+    obj[jid] = ids.slice(-2000)
   }
   fs.writeFileSync(STATE_FILE, JSON.stringify({
     processedIds: obj,
@@ -766,7 +769,7 @@ function markProcessed(jid, msgId) {
   if (!processedIds.has(jid)) processedIds.set(jid, [])
   const ids = processedIds.get(jid)
   ids.push(msgId)
-  if (ids.length > 200) ids.splice(0, ids.length - 200)
+  if (ids.length > 2000) ids.splice(0, ids.length - 2000)
 }
 
 // ── Persistent messageStore ──────────────────────────────────────────────────
@@ -1254,6 +1257,7 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
   let count = 0
   let forcedFlushes = 0
   let active = true
+  let stopped = false
   let tick = null
   const originalEmit = sock.ev.emit
   sock.ev.emit = function (name, value) {
@@ -1293,7 +1297,7 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
   // A missing hook must never keep the connector from connecting.
   sock.ws?.on?.('CB:status', onStatus)
   const open = () => {
-    if (!active || tick) return
+    if (!active || stopped || tick) return
     sync()
     tick = timers.setInterval(() => {
       if (!active || !sync()) return
@@ -1301,30 +1305,61 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
     }, Math.min(1000, Math.max(100, Math.floor(cap / 4))))
   }
   const close = () => {
-    if (!active) return
+    if (!active || stopped) return
+    stopped = true
     if (tick) timers.clearInterval(tick)
     tick = null
+    sock.ws?.off?.('CB:status', onStatus)
+    flush()
+  }
+  const dispose = () => {
+    if (!active) return
+    close()
     flush()
     active = false
     sock.ws?.off?.('CB:status', onStatus)
     sock.ev.emit = originalEmit
   }
-  return { open, flush, close, health: () => ({ secondsBuffered: active && sync() ? Math.floor((Date.now() - started) / 1000) : 0, forcedFlushes }) }
+  return { open, flush, close, dispose, health: () => ({ secondsBuffered: active && sync() ? Math.floor((Date.now() - started) / 1000) : 0, forcedFlushes }) }
 }
 // <<< offline-buffer
+
+// Forced flushes can split Baileys history and app state batches; that remains
+// an accepted limit until Baileys exposes a safe sync completion barrier.
+// Status ACK ownership is specific to Baileys 6.7.24; a future version with
+// attribute-specific handlers needs an explicit capability check.
+// Keep only the old message consumers while Baileys finishes work already
+// admitted before close. A single unref'ed grace timer performs the final drain.
+function retireSocket(oldSock, guard) {
+  if (!oldSock || retiringSockets.has(oldSock)) return
+  guard?.close()
+  guard?.flush()
+  for (const name of oldSock.ev.eventNames()) {
+    if (name !== 'messages.upsert' && name !== 'messaging-history.set') oldSock.ev.removeAllListeners(name)
+  }
+  try { oldSock.end(undefined) } catch {}
+  const finish = () => {
+    const entry = retiringSockets.get(oldSock)
+    if (!entry) return
+    clearTimeout(entry.timer)
+    guard?.flush()
+    guard?.dispose()
+    forcedFlushesTotal += guard?.health().forcedFlushes || 0
+    oldSock.ev.removeAllListeners()
+    retiringSockets.delete(oldSock)
+  }
+  const timer = setTimeout(finish, 10_000)
+  timer.unref?.()
+  retiringSockets.set(oldSock, { timer, finish, guard })
+}
 
 async function _connect() {
   // Tear down any previous socket before building a new one. Without this the
   // old socket keeps its listeners and keeps emitting, inflating the reconnect
   // counter that DRIFT_DETECTED is computed from.
   if (sock) {
-    if (offlineGuard) {
-      offlineGuard.close()
-      forcedFlushesTotal += offlineGuard.health().forcedFlushes
-      offlineGuard = null
-    }
-    try { sock.ev.removeAllListeners() } catch {}
-    try { sock.end(undefined) } catch {}
+    retireSocket(sock, offlineGuard)
+    offlineGuard = null
   }
   if (!fs.existsSync(AUTH_DIR)) {
     logger.fatal('No baileys_auth/ found. Run sync.mjs first.')
@@ -1413,6 +1448,13 @@ async function _connect() {
     },
   })
   offlineGuard = protectOfflineBuffer(sock, { log: (fields, message) => logger.info(fields, message) })
+  const thisGuard = offlineGuard
+  // Baileys' private offline processor cannot be repaired here. Count received
+  // offline nodes separately from consumer progress to expose a stuck queue.
+  const observedSock = sock
+  for (const tag of ['message', 'receipt', 'notification', 'call']) {
+    sock.ws?.on?.(`CB:${tag}`, (node) => { if (observedSock === sock && node?.attrs?.offline) offlineNodesSeen++ })
+  }
 
   sock.ev.on('creds.update', saveCreds)
 
@@ -1432,7 +1474,9 @@ async function _connect() {
   // dump that fills any gap caused by daemon downtime, network drop, or
   // companion-device eviction).
   //
-  // Dedup via processedIds guarantees the same msgId is never appended twice,
+  // The 2000-ID window suppresses replay within a recovery batch; older replays
+  // beyond that window remain an accepted retention limit.
+  // Dedup via processedIds prevents retained msgIds being appended twice,
   // so calling this from multiple event sources is safe.
   //
   // Returns the number of messages actually appended (used for logging the
@@ -1500,15 +1544,16 @@ async function _connect() {
   }
 
   sock.ev.on('messages.upsert', ({ messages, type }) => {
-    processMessages(messages, `upsert:${type}`)
-    saveState()
+    try { processMessages(messages, `upsert:${type}`) } catch (err) { logger.error({ err }, 'Could not process upsert batch') }
+    lastOfflineProgressAt = new Date().toISOString()
+    try { saveState() } catch (err) { logger.error({ err }, 'Could not save daemon state after upsert') }
     // Persist messageStore at the end of every inbound batch (instead of
     // waiting up to 30s for the periodic flush). If the daemon dies between
     // a message arriving and the next periodic flush, the recipient of any
     // subsequent retry-request hits getMessage MISS and stays in "waiting".
     // _saveMessageStoreInFlight guards against concurrent writes, so this
     // is cheap to call from a hot handler.
-    saveMessageStore()
+    try { saveMessageStore() } catch (err) { logger.error({ err }, 'Could not save message store after upsert') }
   })
 
   // CRITICAL: After every reconnect, WhatsApp re-delivers any messages we
@@ -1521,7 +1566,9 @@ async function _connect() {
   // We process all of them — the dedup map filters duplicates.
   sock.ev.on('messaging-history.set', ({ messages, syncType, isLatest, progress }) => {
     if (!messages || messages.length === 0) return
-    const recovered = processMessages(messages, `history:${syncType}`)
+    let recovered = 0
+    try { recovered = processMessages(messages, `history:${syncType}`) } catch (err) { logger.error({ err }, 'Could not process history batch') }
+    lastOfflineProgressAt = new Date().toISOString()
     logger.info({
       received: messages.length,
       recovered,
@@ -1529,13 +1576,13 @@ async function _connect() {
       isLatest,
       progress,
     }, 'History sync processed (gap recovery)')
-    saveState()
-    saveMessageStore()
+    try { saveState() } catch (err) { logger.error({ err }, 'Could not save daemon state after history') }
+    try { saveMessageStore() } catch (err) { logger.error({ err }, 'Could not save message store after history') }
   })
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
     if (connection === 'open') {
-      offlineGuard.open()
+      thisGuard.open()
       connected = true
       reconnectDelay = 3000
       disconnectedSince = null
@@ -1548,7 +1595,8 @@ async function _connect() {
     }
 
     if (connection === 'close') {
-      offlineGuard.close()
+      // Drain only; _connect() retires the socket, so its creds.update stays live.
+      thisGuard.close()
       connected = false
       recentReconnects.push(Date.now())
       _recomputeDaemonState('connection.close')
@@ -1622,6 +1670,8 @@ function startPeriodicTasks() {
       ...inboundHealth(),
       secondsBuffered: offlineGuard?.health().secondsBuffered || 0,
       forcedFlushes: forcedFlushesTotal + (offlineGuard?.health().forcedFlushes || 0),
+      offlineNodesSeen,
+      lastOfflineProgressAt,
       messageStoreSize: messageStore.size,
       indexSize: jidToFile.size,
       reconnectsInWindow: recentReconnects.length,
@@ -1711,27 +1761,27 @@ async function main() {
   const ipcServer = startIPC()
   startPeriodicTasks()
 
-  process.on('SIGTERM', () => {
-    logger.info('SIGTERM received, shutting down...')
+  let shuttingDown = false
+  const shutdown = async (signal) => {
+    if (shuttingDown) process.exit(0)
+    shuttingDown = true
+    logger.info(`${signal} received, shutting down...`)
     offlineGuard?.close()
-    saveState()
-    saveMessageStore()
-    releaseLock()
-    ipcServer.close()
+    for (const entry of retiringSockets.values()) entry.guard?.flush()
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    offlineGuard?.flush()
+    for (const entry of [...retiringSockets.values()]) entry.finish()
+    // A full disk must not turn a clean stop into an unhandled rejection that
+    // leaves the lock behind.
+    try { saveState() } catch (err) { logger.error({ err }, 'Could not save daemon state on shutdown') }
+    try { saveMessageStore() } catch (err) { logger.error({ err }, 'Could not save message store on shutdown') }
+    try { releaseLock() } catch {}
+    try { ipcServer.close() } catch {}
     try { fs.unlinkSync(SOCKET_PATH) } catch {}
     process.exit(0)
-  })
-
-  process.on('SIGINT', () => {
-    logger.info('SIGINT received, shutting down...')
-    offlineGuard?.close()
-    saveState()
-    saveMessageStore()
-    releaseLock()
-    ipcServer.close()
-    try { fs.unlinkSync(SOCKET_PATH) } catch {}
-    process.exit(0)
-  })
+  }
+  process.on('SIGTERM', () => { void shutdown('SIGTERM') })
+  process.on('SIGINT', () => { void shutdown('SIGINT') })
 
   await connect()
   logger.info({ pid: process.pid }, 'Daemon started')

@@ -6,28 +6,27 @@ import assert from 'node:assert/strict'
 import { protectOfflineBuffer } from './lib/offline-buffer-block.mjs'
 
 let B = null
-try { B = await import('@whiskeysockets/baileys') } catch {}
-const skip = B ? false : 'scripts/node_modules not installed'
+let WebSocketClient = null
+let importError = null
+try {
+  B = await import('@whiskeysockets/baileys')
+  ;({ WebSocketClient } = await import('../node_modules/@whiskeysockets/baileys/lib/Socket/Client/websocket.js'))
+} catch (err) { importError = err }
+const skip = B && WebSocketClient ? false : `Baileys import failed: ${importError?.stack || 'missing export'}`
 const quiet = { level: 'silent', child() { return quiet }, trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {} }
 const settle = (ms = 150) => new Promise((r) => setTimeout(r, ms))
 
-// Baileys captures ws.send when it builds the socket, so the recorder goes on the
-// class: one throwaway socket gives us its prototype.
+// Stub the class before any socket constructor can call connect.
 let wire = null
 function stubWire() {
   if (wire) return
-  const probe = B.default({
-    version: [2, 3000, 1], waWebSocketUrl: 'ws://127.0.0.1:9', logger: quiet,
-    auth: { creds: B.initAuthCreds(), keys: { get: async () => ({}), set: async () => {} } },
-  })
-  probe.ws.on('error', () => {})
-  const proto = Object.getPrototypeOf(probe.ws)
   wire = { frames: [] }
+  const proto = WebSocketClient.prototype
   Object.defineProperty(proto, 'isOpen', { get: () => true, configurable: true })
+  // The constructor invokes this stub; no network API is reached.
   proto.connect = function () {}
   proto.close = function () {}
   proto.send = function (data, cb) { wire.frames.push(Buffer.from(data)); cb?.(); return true }
-  probe.end(undefined)
 }
 
 async function realSocket() {
