@@ -121,6 +121,80 @@ async function mapMessage(sock, msg, contacts, senderName, baileys) {
 
 // ── Adapter ──────────────────────────────────────────────────────────────────
 
+// >>> offline-buffer
+// Guard Baileys 6.7.24's offline event buffer without touching its internals.
+function bufferCapMs(raw) {
+  if (raw === undefined || raw === '') return 30_000
+  if (!/^[1-9]\d*$/.test(String(raw))) return 30_000
+  const seconds = Number(raw)
+  return Number.isSafeInteger(seconds) && seconds <= 3600 ? seconds * 1000 : 30_000
+}
+
+function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers = globalThis } = {}) {
+  const cap = bufferCapMs(env.WA_OFFLINE_BUFFER_MAX_SECONDS)
+  let started = 0
+  let count = 0
+  let forcedFlushes = 0
+  let active = true
+  let tick = null
+  const originalEmit = sock.ev.emit
+  sock.ev.emit = function (name, value) {
+    if (active && name === 'messages.upsert' && sock.ev.isBuffering?.()) count += value?.messages?.length || 0
+    return originalEmit.call(this, name, value)
+  }
+  const sync = () => {
+    if (!sock.ev.isBuffering?.()) { started = 0; count = 0; return false }
+    if (!started) started = Date.now()
+    return true
+  }
+  const flush = (forced = false) => {
+    if (!active || !sync()) return false
+    const durationSeconds = Math.round((Date.now() - started) / 1000)
+    const messages = count
+    let didFlush = false
+    // A throwing listener must not stop the timer, crash the daemon or keep the
+    // caller from scheduling its reconnect.
+    try { didFlush = sock.ev.flush() } catch { log({ messages }, 'Offline event buffer flush failed') }
+    started = 0
+    count = 0
+    if (didFlush) {
+      if (forced) forcedFlushes++
+      log({ messages, durationSeconds, forced }, 'Offline event buffer flushed')
+    }
+    return didFlush
+  }
+  // Baileys emits CB:status only if the stanza is received. Its 6.7.24
+  // handlers do not subscribe to this tag. If a newer version does, defer.
+  const onStatus = (node) => {
+    if (node?.tag !== 'status' || !node.attrs?.id) return
+    if (sock.ws.listenerCount?.('CB:status') > 1) return
+    Promise.resolve().then(() => sock.sendMessageAck(node)).catch(() => {
+      log({}, 'Status stanza ack failed')
+    })
+  }
+  // A missing hook must never keep the connector from connecting.
+  sock.ws?.on?.('CB:status', onStatus)
+  const open = () => {
+    if (!active || tick) return
+    sync()
+    tick = timers.setInterval(() => {
+      if (!active || !sync()) return
+      if (Date.now() - started >= cap) flush(true)
+    }, Math.min(1000, Math.max(100, Math.floor(cap / 4))))
+  }
+  const close = () => {
+    if (!active) return
+    if (tick) timers.clearInterval(tick)
+    tick = null
+    flush()
+    active = false
+    sock.ws?.off?.('CB:status', onStatus)
+    sock.ev.emit = originalEmit
+  }
+  return { open, flush, close, health: () => ({ secondsBuffered: active && sync() ? Math.floor((Date.now() - started) / 1000) : 0, forcedFlushes }) }
+}
+// <<< offline-buffer
+
 // >>> wa-web-version (identical in daemon.mjs, sync.mjs and win/lib/adapter.mjs; scripts/test/wa-web-version.test.mjs runs all three)
 // WhatsApp refuses a socket that announces an outdated web version: on
 // 2026-11-30 at 19:14 every install got code 405 on each reconnect because the
@@ -207,6 +281,8 @@ export async function createAdapter({ paths, tz = 'America/Bogota', env = proces
     } catch (err) {
       throw assertNetwork(tagged('no-net', `Cannot determine WhatsApp version: ${err.message}`))
     }
+    // `registered` stays false on a QR-linked device; `me.id` is what Baileys checks.
+    const linkedAtCreation = !!auth.state?.creds?.me?.id
     const sock = makeWASocket({
       version,
       auth: auth.state,
@@ -216,6 +292,15 @@ export async function createAdapter({ paths, tz = 'America/Bogota', env = proces
       markOnlineOnConnect: false,
       browser: ['Vault Connector', 'Chrome', '120.0.0'],
     })
+    // A full first-link history may take longer than the daemon's cap. The
+    // adapter's fetch window ends at 30 s, so guard only subsequent sockets.
+    const guard = protectOfflineBuffer(sock, { env })
+    sock.ev.on('connection.update', ({ connection }) => {
+      if (connection === 'open' && linkedAtCreation) guard.open()
+      if (connection === 'close') guard.close()
+    })
+    const end = sock.end.bind(sock)
+    sock.end = (...args) => { guard.close(); return end(...args) }
     sock.ev.on('creds.update', auth.saveCreds)
     if (onEvent) onEvent(sock)
     return sock

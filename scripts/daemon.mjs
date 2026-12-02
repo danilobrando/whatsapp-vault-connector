@@ -215,6 +215,8 @@ const logger = pino({
 // ── State ────────────────────────────────────────────────────────────────────
 
 let sock = null
+let offlineGuard = null
+let forcedFlushesTotal = 0
 let connected = false
 let contacts = {}
 let jidToFile = new Map()
@@ -1237,11 +1239,90 @@ async function resolveWaWebVersion({ env = process.env, fetchImpl = globalThis.f
 }
 // <<< wa-web-version
 
+// >>> offline-buffer
+// Guard Baileys 6.7.24's offline event buffer without touching its internals.
+function bufferCapMs(raw) {
+  if (raw === undefined || raw === '') return 30_000
+  if (!/^[1-9]\d*$/.test(String(raw))) return 30_000
+  const seconds = Number(raw)
+  return Number.isSafeInteger(seconds) && seconds <= 3600 ? seconds * 1000 : 30_000
+}
+
+function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers = globalThis } = {}) {
+  const cap = bufferCapMs(env.WA_OFFLINE_BUFFER_MAX_SECONDS)
+  let started = 0
+  let count = 0
+  let forcedFlushes = 0
+  let active = true
+  let tick = null
+  const originalEmit = sock.ev.emit
+  sock.ev.emit = function (name, value) {
+    if (active && name === 'messages.upsert' && sock.ev.isBuffering?.()) count += value?.messages?.length || 0
+    return originalEmit.call(this, name, value)
+  }
+  const sync = () => {
+    if (!sock.ev.isBuffering?.()) { started = 0; count = 0; return false }
+    if (!started) started = Date.now()
+    return true
+  }
+  const flush = (forced = false) => {
+    if (!active || !sync()) return false
+    const durationSeconds = Math.round((Date.now() - started) / 1000)
+    const messages = count
+    let didFlush = false
+    // A throwing listener must not stop the timer, crash the daemon or keep the
+    // caller from scheduling its reconnect.
+    try { didFlush = sock.ev.flush() } catch { log({ messages }, 'Offline event buffer flush failed') }
+    started = 0
+    count = 0
+    if (didFlush) {
+      if (forced) forcedFlushes++
+      log({ messages, durationSeconds, forced }, 'Offline event buffer flushed')
+    }
+    return didFlush
+  }
+  // Baileys emits CB:status only if the stanza is received. Its 6.7.24
+  // handlers do not subscribe to this tag. If a newer version does, defer.
+  const onStatus = (node) => {
+    if (node?.tag !== 'status' || !node.attrs?.id) return
+    if (sock.ws.listenerCount?.('CB:status') > 1) return
+    Promise.resolve().then(() => sock.sendMessageAck(node)).catch(() => {
+      log({}, 'Status stanza ack failed')
+    })
+  }
+  // A missing hook must never keep the connector from connecting.
+  sock.ws?.on?.('CB:status', onStatus)
+  const open = () => {
+    if (!active || tick) return
+    sync()
+    tick = timers.setInterval(() => {
+      if (!active || !sync()) return
+      if (Date.now() - started >= cap) flush(true)
+    }, Math.min(1000, Math.max(100, Math.floor(cap / 4))))
+  }
+  const close = () => {
+    if (!active) return
+    if (tick) timers.clearInterval(tick)
+    tick = null
+    flush()
+    active = false
+    sock.ws?.off?.('CB:status', onStatus)
+    sock.ev.emit = originalEmit
+  }
+  return { open, flush, close, health: () => ({ secondsBuffered: active && sync() ? Math.floor((Date.now() - started) / 1000) : 0, forcedFlushes }) }
+}
+// <<< offline-buffer
+
 async function _connect() {
   // Tear down any previous socket before building a new one. Without this the
   // old socket keeps its listeners and keeps emitting, inflating the reconnect
   // counter that DRIFT_DETECTED is computed from.
   if (sock) {
+    if (offlineGuard) {
+      offlineGuard.close()
+      forcedFlushesTotal += offlineGuard.health().forcedFlushes
+      offlineGuard = null
+    }
     try { sock.ev.removeAllListeners() } catch {}
     try { sock.end(undefined) } catch {}
   }
@@ -1331,6 +1412,7 @@ async function _connect() {
       return undefined
     },
   })
+  offlineGuard = protectOfflineBuffer(sock, { log: (fields, message) => logger.info(fields, message) })
 
   sock.ev.on('creds.update', saveCreds)
 
@@ -1453,6 +1535,7 @@ async function _connect() {
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
     if (connection === 'open') {
+      offlineGuard.open()
       connected = true
       reconnectDelay = 3000
       disconnectedSince = null
@@ -1465,6 +1548,7 @@ async function _connect() {
     }
 
     if (connection === 'close') {
+      offlineGuard.close()
       connected = false
       recentReconnects.push(Date.now())
       _recomputeDaemonState('connection.close')
@@ -1536,6 +1620,8 @@ function startPeriodicTasks() {
       connected,
       state: daemonState,
       ...inboundHealth(),
+      secondsBuffered: offlineGuard?.health().secondsBuffered || 0,
+      forcedFlushes: forcedFlushesTotal + (offlineGuard?.health().forcedFlushes || 0),
       messageStoreSize: messageStore.size,
       indexSize: jidToFile.size,
       reconnectsInWindow: recentReconnects.length,
@@ -1627,6 +1713,7 @@ async function main() {
 
   process.on('SIGTERM', () => {
     logger.info('SIGTERM received, shutting down...')
+    offlineGuard?.close()
     saveState()
     saveMessageStore()
     releaseLock()
@@ -1637,6 +1724,7 @@ async function main() {
 
   process.on('SIGINT', () => {
     logger.info('SIGINT received, shutting down...')
+    offlineGuard?.close()
     saveState()
     saveMessageStore()
     releaseLock()
