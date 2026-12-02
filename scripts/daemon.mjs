@@ -1334,8 +1334,10 @@ function retireSocket(oldSock, guard) {
   if (!oldSock || retiringSockets.has(oldSock)) return
   guard?.close()
   guard?.flush()
-  for (const name of oldSock.ev.eventNames()) {
-    if (name !== 'messages.upsert' && name !== 'messaging-history.set') oldSock.ev.removeAllListeners(name)
+  // Named one by one: Baileys' `ev` is a facade without eventNames(), and its
+  // internal 'event' listener is what dispatches a flush to the consumers.
+  for (const name of ['connection.update', 'creds.update', 'contacts.set', 'contacts.upsert']) {
+    try { oldSock.ev.removeAllListeners(name) } catch {}
   }
   try { oldSock.end(undefined) } catch {}
   const finish = () => {

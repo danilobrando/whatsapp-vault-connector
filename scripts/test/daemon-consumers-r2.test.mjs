@@ -1,13 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const scripts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const fixtureRoot = path.resolve(scripts, '../.encargo/r2-fixtures')
+const bufferUrl = pathToFileURL(path.join(scripts, 'node_modules/@whiskeysockets/baileys/lib/index.js')).href
+const skip = fs.existsSync(fileURLToPath(bufferUrl)) ? false : 'scripts/node_modules not installed'
 const fakeBaileys = `
+import { makeEventBuffer } from '${bufferUrl}'
 import { EventEmitter } from 'node:events'
 export const DisconnectReason = { loggedOut: 401 }
 export const isJidGroup = () => false
@@ -19,31 +22,20 @@ export const proto = { Message: { AppStateSyncKeyData: { fromObject: x => x } } 
 export const useMultiFileAuthState = async () => ({ state: { creds: initAuthCreds() }, saveCreds: async () => {} })
 export const fetchLatestBaileysVersion = async () => ({ version: [2, 3000, 1] })
 let serial = 0
+const evs = []
 const msg = (id) => ({ key: { id, remoteJid: '10001@s.whatsapp.net', fromMe: false }, message: { conversation: 'synthetic ' + id }, messageTimestamp: 1, pushName: 'Fixture' })
 function makeWASocket() {
   const n = ++serial
-  const ev = new EventEmitter()
+  // The REAL buffer: its ev is a facade, not an EventEmitter.
+  const ev = makeEventBuffer({ debug() {}, trace() {}, info() {}, warn() {}, error() {} })
+  evs.push(ev)
   const ws = new EventEmitter()
-  let buffering = false, pending = []
-  ev.isBuffering = () => buffering
-  ev.buffer = () => { buffering = true }
-  ev.flush = () => {
-    if (!buffering) return false
-    buffering = false
-    const batch = pending; pending = []
-    for (const [name, value] of batch) EventEmitter.prototype.emit.call(ev, name, value)
-    return true
-  }
-  ev.emit = function(name, value) {
-    if (buffering && (name === 'messages.upsert' || name === 'messaging-history.set')) { pending.push([name, value]); return true }
-    return EventEmitter.prototype.emit.call(this, name, value)
-  }
   const sock = { ev, ws, user: { id: 'self@s.whatsapp.net' }, end() {}, sendMessageAck: async () => {} }
   setTimeout(() => {
     ev.emit('connection.update', { connection: 'open' })
     ev.buffer()
     if (n === 1) {
-      ev.emit('messaging-history.set', { messages: Array.from({ length: 201 }, (_, i) => msg('id' + i)), syncType: 2 })
+      ev.emit('messaging-history.set', { chats: [], contacts: [], messages: Array.from({ length: 201 }, (_, i) => msg('id' + i)), syncType: 2 })
       setTimeout(() => {
         ev.flush()
         ev.buffer()
@@ -51,16 +43,18 @@ function makeWASocket() {
         ev.flush()
         ev.buffer()
         ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 515 } } } })
-        setTimeout(() => ev.emit('messages.upsert', { messages: [msg('late-old')], type: 'notify' }), 80)
+        setTimeout(() => { ev.buffer(); ev.emit('messages.upsert', { messages: [msg('late-old')], type: 'notify' }) }, 80)
       }, 60)
     } else if (n === 2) {
       ev.emit('messages.upsert', { messages: [msg('second')], type: 'notify' })
       setTimeout(() => ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 515 } } } }), 80)
     } else {
       ev.emit('messages.upsert', { messages: [msg('third')], type: 'notify' })
+      // A stale event from the first, retired socket must change nothing.
+      evs[0].emit('connection.update', { connection: 'open' })
       setTimeout(() => {
         process.kill(process.pid, 'SIGTERM')
-        setTimeout(() => ev.emit('messages.upsert', { messages: [msg('during-term')], type: 'notify' }), 80)
+        setTimeout(() => { ev.buffer(); ev.emit('messages.upsert', { messages: [msg('during-term')], type: 'notify' }) }, 80)
       }, 80)
     }
   }, 20)
@@ -70,9 +64,8 @@ export { makeWASocket }
 export default { makeWASocket }
 `
 
-test('daemon consumers persist 201 IDs once, two reconnects, closing work and SIGTERM work', { timeout: 30000 }, async () => {
-  fs.mkdirSync(fixtureRoot, { recursive: true })
-  const dir = fs.mkdtempSync(path.join(fixtureRoot, 'daemon-'))
+test('daemon consumers persist 201 IDs once, two reconnects, closing work and SIGTERM work', { timeout: 30000, skip }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-r2-'))
   const install = path.join(dir, 'scripts')
   fs.mkdirSync(path.join(install, 'lib'), { recursive: true })
   fs.mkdirSync(path.join(install, 'logs'), { recursive: true })
@@ -100,6 +93,9 @@ test('daemon consumers persist 201 IDs once, two reconnects, closing work and SI
       child.on('exit', code => { clearTimeout(timer); resolve(code) })
     })
     assert.equal(code, 0, stderr)
+    const log = fs.readFileSync(path.join(install, 'logs/daemon.log'), 'utf8')
+    assert.equal((log.match(/Connected to WhatsApp/g) || []).length, 3)
+    assert.doesNotMatch(log, /is not a function/)
     const files = fs.readdirSync(path.join(dir, 'inbox')).filter(f => f.endsWith('.md'))
     assert.equal(files.length, 1)
     const content = fs.readFileSync(path.join(dir, 'inbox', files[0]), 'utf8')
