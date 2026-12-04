@@ -211,12 +211,14 @@ Add to `~/.claude/settings.json` (creates the file if missing):
 
 If `~/.claude/settings.json` already exists with other hooks, merge the new one into the array.
 
+To send any requested regular file, use `whatsapp_send_document`. Before calling it, show the filename, size, chat, and caption and get confirmation. Optional limits are configured with `WA_DOCUMENT_ALLOWED_DIRS`, `WA_DOCUMENT_MAX_BYTES`, and `WA_DOCUMENT_BLOCKLIST`. The MCP tool resolves `to` to one chat and returns redacted candidates for ambiguous names. The connector always blocks its own `baileys_auth/`, `.run/`, credential stores, and session backups.
+
 ## File map of the connector
 
 | Path | Role |
 |---|---|
 | `__SCRIPTS_DIR__/daemon.mjs` | Persistent Baileys connection; IPC server; messageStore |
-| `__SCRIPTS_DIR__/mcp/mcp-server.mjs` | MCP server exposing `whatsapp_send`, `whatsapp_search_contacts`, `whatsapp_read_recent`, `whatsapp_daemon_status` |
+| `__SCRIPTS_DIR__/mcp/mcp-server.mjs` | MCP server exposing `whatsapp_send`, `whatsapp_send_document`, `whatsapp_search_contacts`, `whatsapp_read_recent`, `whatsapp_daemon_status` |
 | `__SCRIPTS_DIR__/sync.mjs` | One-shot QR pairing + history export (`--groups` to include group chats) |
 | `__SCRIPTS_DIR__/wa-fix.py` | Self-healing: doctor + fix + repair + version. Repair is the escalation for any drift signal. |
 | `__SCRIPTS_DIR__/wa-watchdog.sh` | Periodic launchd job (60s) that kills + restarts daemon when heartbeat goes stale |

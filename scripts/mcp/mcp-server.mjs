@@ -225,6 +225,20 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: 'whatsapp_send_document',
+      description: 'Send any requested regular file through the connected WhatsApp daemon. Optional WA_DOCUMENT_ALLOWED_DIRS, WA_DOCUMENT_MAX_BYTES, and WA_DOCUMENT_BLOCKLIST settings apply when configured. System 3 must show filename, size, chat, and caption and get confirmation before calling.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          to: { type: 'string', description: 'Contact or group name, phone number, group ID, or full JID.' },
+          path: { type: 'string', description: 'Path to a readable regular file.' },
+          caption: { type: 'string', description: 'Optional message shown with the document.' },
+          expected_sha256: { type: 'string', description: 'Optional 64-character SHA-256 integrity check for the exact bytes.' },
+        },
+        required: ['to', 'path'],
+      },
+    },
+    {
       name: 'whatsapp_search_contacts',
       description: 'Search WhatsApp conversations by name. Returns both individuals (with phone) and groups (with JID), each tagged kind: "individual" | "group".',
       inputSchema: {
@@ -391,6 +405,35 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return { content: [{ type: 'text', text: `Send failed: ${resp.error}` }], isError: true }
     } catch (err) {
       return { content: [{ type: 'text', text: err.message }], isError: true }
+    }
+  }
+
+  if (name === 'whatsapp_send_document') {
+    try {
+      const resolved = resolveContact(args.to)
+      if (!resolved) return { content: [{ type: 'text', text: 'No encontré el chat indicado.' }], isError: true }
+      if (resolved.ambiguous) {
+        const candidates = resolved.ambiguous.map(({ name: candidateName, kind }, index) => ({
+          name: /\d{7,}|@|[\\/]/.test(candidateName) ? `Candidato ${index + 1}` : candidateName,
+          kind,
+          index: index + 1,
+        }))
+        return { content: [{ type: 'text', text: `Encontré varios chats con ese nombre. ¿Cuál eliges? ${JSON.stringify(candidates)}` }], isError: true }
+      }
+      const resp = await sendToDaemon({
+        cmd: 'send_document', jid: resolved.jid, path: args.path,
+        ...(typeof args.caption === 'string' ? { caption: args.caption } : {}),
+        ...(typeof args.expected_sha256 === 'string' ? { expected_sha256: args.expected_sha256 } : {}),
+        client: 'mcp-server',
+      })
+      if (resp.ok) {
+        const fileName = path.basename(args.path).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 180) || 'archivo'
+        const displayName = String(resp.displayName || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120) || 'chat'
+        return { content: [{ type: 'text', text: `Envié ${fileName} a ${displayName}.` }] }
+      }
+      return { content: [{ type: 'text', text: resp.error || 'No pude enviar el documento por WhatsApp.' }], isError: true }
+    } catch {
+      return { content: [{ type: 'text', text: `No pude enviar ${args.fileName || args.path.split(/[\\/]/).pop()} por WhatsApp. Puedes intentarlo de nuevo` }], isError: true }
     }
   }
 

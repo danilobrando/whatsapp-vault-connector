@@ -56,11 +56,14 @@ test('sync and daemon both use the shared resolver; sync has no default factory 
   assert.doesNotMatch(sync, /import\s+makeWASocket\s*,/)
   assert.match(daemon, /await import\('@whiskeysockets\/baileys'\)/)
   assert.match(daemon, /await import\('\.\/lib\/baileys-compat\.mjs'\)/)
-  for (const file of ['send.mjs', 'send-document.mjs', 'download_wa_photo.mjs']) {
+  for (const file of ['send.mjs', 'download_wa_photo.mjs']) {
     const source = fs.readFileSync(path.join(ROOT, 'scripts', file), 'utf8')
     assert.match(source, /await import\('\.\/lib\/baileys-compat\.mjs'\)/, file)
     assert.doesNotMatch(source, /import makeWASocket\s*,/, file)
   }
+  const documentCli = fs.readFileSync(path.join(ROOT, 'scripts/send-document.mjs'), 'utf8')
+  assert.match(documentCli, /Usa la conversación de System 3/)
+  assert.doesNotMatch(documentCli, /sendToDaemon|net\.createConnection|@whiskeysockets\/baileys|baileys-compat|makeWASocket|useMultiFileAuthState/)
 })
 
 test('manifest and lock retain the exact Baileys pin', () => {

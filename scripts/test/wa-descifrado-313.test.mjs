@@ -57,10 +57,10 @@ test('ac001: incoming decrypt failures never block sends; real disconnection doe
     for (let i = 0; i < 30; i++) h.__test.push('15551234567@s.whatsapp.net', 'Invalid PreKey ID')
     assert.equal(h.__test.health().decryptReceptionDegraded, true)
     assert.equal(h.__test.health().preKeyRepairNeedsRelinkQuestion, false)
-    const sent = await h.__test.command({ cmd: 'send', jid: '15551234567@s.whatsapp.net', text: 'fixture' })
-    assert.equal(sent.ok, true)
+    const sent = await h.__test.command({ cmd: 'send', to: '15551234567@s.whatsapp.net', text: 'fixture' })
+    assert.equal(sent.ok, true, JSON.stringify(sent))
     h.__test.setup({ connected: false })
-    const blocked = await h.__test.command({ cmd: 'send', jid: '15551234567@s.whatsapp.net', text: 'fixture' })
+    const blocked = await h.__test.command({ cmd: 'send', to: '15551234567@s.whatsapp.net', text: 'fixture' })
     assert.equal(blocked.ok, false)
     assert.equal(blocked.error, 'WhatsApp not connected')
   } finally { fs.rmSync(h.dir, { recursive: true, force: true }) }

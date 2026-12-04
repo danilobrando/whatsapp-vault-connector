@@ -22,6 +22,9 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 
 ## [3.1.3] — En curso
 
+### Añadido
+- Los documentos se envían por la sesión conectada del daemon. Los límites de carpeta, bytes y patrones de nombre son opciones configurables; las credenciales propias siguen protegidas.
+
 ### Corregido
 - Enmienda a S3-1054: los fallos de descifrado entrantes degradan recepción, pero no bloquean envíos. Si `Invalid PreKey ID` suma al menos 10 fallos en la última hora y es mayoría, Baileys 6.7.24 sube un lote de prekeys como máximo cada seis horas, con el límite persistido entre reinicios; el inventario local no interviene en el disparo.
 - La pregunta de revinculación compara dos ventanas cerradas de 15 minutos; solo aparece tras una subida exitosa si persisten fallos y caduca. Una mejora a cero la elimina. La huella por chat usa HMAC-SHA256 con clave aleatoria solo en memoria, y `doctor` separa la estabilidad de conexión de la pregunta de revinculación.

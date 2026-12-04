@@ -67,3 +67,7 @@ to know what was said, that is the vault.
 
 Getting your WhatsApp account banned for automating it. That is the documented,
 expected risk of using an unofficial client; see the README.
+
+### Document sending
+
+Document sending accepts any readable regular file unless an administrator configures a limit. `WA_DOCUMENT_ALLOWED_DIRS` is a colon-separated list of real-path roots, `WA_DOCUMENT_MAX_BYTES` is an optional positive byte cap, and `WA_DOCUMENT_BLOCKLIST` is an optional colon-separated list of filename regular expressions. All are off when unset. The daemon always blocks files under its own `baileys_auth/` and `baileys_auth_backup_*` credential directories. Document attempt audit rows contain the full content SHA-256, byte count, MIME type, client label, outcome, chat kind, and a short JID fingerprint; they never contain paths, filenames, captions, bytes, or a full JID/number. System 3 owns the confirmation policy and should show filename, size, chat, and caption before calling the tool; optional `expected_sha256` enforces byte integrity.

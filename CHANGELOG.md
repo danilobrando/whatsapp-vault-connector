@@ -25,6 +25,9 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 
 ## [3.1.3] — In progress
 
+### Added
+- Documents can be sent through the connected daemon session. Folder, byte-size, and filename-pattern limits are optional daemon settings; own authentication files remain protected.
+
 ### Fixed
 - Amend S3-1054: inbound decrypt failures degrade reception without blocking sends; a majority signal of at least 10 `Invalid PreKey ID` failures in the last hour forces a Baileys pre-key upload no more than once every six hours, persisted across restarts.
 - Send failures no longer expose Baileys exception text over IPC or MCP; callers receive fixed public copy and a bounded error class.
