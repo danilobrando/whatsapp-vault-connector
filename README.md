@@ -480,3 +480,13 @@ the licence of everything you get when you install it.
 - [qrcode-terminal](https://github.com/gtanner/qrcode-terminal) — QR rendering for pairing.
 
 Baileys is third-party software that interacts with WhatsApp via the same protocol WhatsApp Web uses. WhatsApp has not endorsed this and may change behavior at any time. Use at your own risk and in accordance with WhatsApp's Terms of Service.
+
+### Sending documents
+
+Use the `whatsapp_send_document` conversation tool for any readable regular file. Before calling it, System 3 must show the filename, size, destination chat, and caption and get confirmation. An optional `expected_sha256` checks that the bytes still match that approval. By default there is no folder, size, or filename-pattern restriction; configure any of these daemon options to enable one:
+
+- `WA_DOCUMENT_ALLOWED_DIRS`: colon-separated allowed roots, checked using real paths and path-boundary containment (including symlinks).
+- `WA_DOCUMENT_MAX_BYTES`: positive byte limit, checked before and during reading.
+- `WA_DOCUMENT_BLOCKLIST`: colon-separated regular-expression patterns matched against the filename.
+
+The connector always protects its own `baileys_auth/`, `.run/`, credential stores, and session backups. The legacy `scripts/send-document.mjs` only directs users to the conversation tool. MCP resolves `to` to one chat before IPC; ambiguous results return redacted `{name, kind, index}` candidates without sending. IPC success includes `msgId`, `bytes`, `sha256`, a sanitized `displayName`, and `kind`. Errors use the causes `not_connected`, `not_found`, `ambiguous`, `sha_mismatch`, `too_large`, `outside_allowed`, `blocked_name`, `read_error`, `send_failed`, or `drift`.

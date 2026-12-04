@@ -21,6 +21,16 @@ description: |
 
   Do NOT use for sending one specific message once the connector is running
   (use the whatsapp_send MCP tool), or for any other messaging platform.
+
+  Send any requested readable regular file with whatsapp_send_document. Before
+  calling it, show filename, size, destination chat, and caption and get the
+  user's confirmation. System 3 owns the confirmation policy; the connector
+  optionally verifies expected_sha256 and applies WA_DOCUMENT_ALLOWED_DIRS,
+  WA_DOCUMENT_MAX_BYTES, and WA_DOCUMENT_BLOCKLIST only when configured. The
+  MCP tool resolves the destination first and returns redacted candidates for
+  ambiguous names; it never sends until one destination is resolved. The
+  connector always blocks its own baileys_auth/, .run/, credential stores, and
+  session backups.
 ---
 
 # whatsapp-connector

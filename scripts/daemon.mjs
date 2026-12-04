@@ -56,6 +56,8 @@ const {
 import pino from 'pino'
 import crypto from 'crypto'
 import fs from 'fs'
+import { pipeline } from 'node:stream/promises'
+import { Transform } from 'node:stream'
 import path from 'path'
 import net from 'net'
 import { spawnSync } from 'node:child_process'
@@ -105,6 +107,25 @@ const SOCKET_PATH = process.env.WA_SOCKET_PATH || path.join(RUN_DIR, 'daemon.soc
 const LEGACY_SOCKET_PATH = process.env.WA_LEGACY_SOCKET_PATH || '/tmp/whatsapp-daemon.sock'
 const MSGSTORE_FILE = path.join(__dir, '.message_store.json')
 const HEARTBEAT_FILE = path.join(__dir, '.daemon_heartbeat')
+// Product decision D-1714: the connector is generic. Flip this one constant
+// only if Danny changes the policy protecting this connector's own credentials.
+const PROTECT_OWN_CREDENTIALS = true
+const configuredDocumentMax = Number(process.env.WA_DOCUMENT_MAX_BYTES)
+const DOCUMENT_MAX_BYTES = process.env.WA_DOCUMENT_MAX_BYTES && Number.isSafeInteger(configuredDocumentMax) && configuredDocumentMax > 0
+  ? configuredDocumentMax
+  : null
+
+function cleanupOrphanDocumentTemps() {
+  try {
+    for (const name of fs.readdirSync(RUN_DIR)) {
+      if (!/^document-.*\.tmp$/.test(name)) continue
+      try { fs.rmSync(path.join(RUN_DIR, name), { force: true }) }
+      catch (err) { logger.warn({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Failed to remove orphan document temp') }
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') logger.warn({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Failed to scan document temps')
+  }
+}
 
 function loadedBaileysVersion() {
   let entry
@@ -964,11 +985,184 @@ function resolveContact(nameOrPhone) {
   return { jid: results[0].jid, displayName: results[0].name, kind: results[0].kind }
 }
 
+// Resolve the recipient and apply the same connection / drift guard for both
+// text and document sends. Keep the state recomputation immediately before the
+// outbound guard: stale decrypt evidence must not block a send indefinitely.
+function guardOutbound(cmd) {
+  if (!sock || !connected) return { reason: cmd.cmd === 'send_document' ? 'not_connected' : 'not-connected' }
+  _recomputeDaemonState(cmd.cmd === 'send' ? 'send.guard' : 'send_document.guard')
+  if (daemonState === DAEMON_STATE.DRIFT_DETECTED) return { reason: 'drift' }
+  const explicit = cmd.jid
+    ? {
+        jid: cmd.jid,
+        displayName: cmd.jid,
+        kind: cmd.jid.endsWith('@g.us') ? 'group' : 'individual',
+      }
+    : null
+  const resolved = cmd.cmd !== 'send_document'
+    ? (explicit || resolveContact(cmd.to))
+    : (explicit || (() => {
+        const raw = String(cmd.to || '').trim()
+        if (/@(s\.whatsapp\.net|g\.us|lid|broadcast)$/.test(raw) || /^\+?[\d\-\s]{7,}$/.test(raw)) return resolveContact(raw)
+        const matches = searchContacts(raw)
+        if (matches.length > 1) {
+          const exact = matches.filter((entry) => entry.name.toLowerCase() === raw.toLowerCase())
+          if (exact.length === 1) return exact[0]
+          return { ambiguous: matches.slice(0, 8) }
+        }
+        return matches[0] || resolveContact(raw)
+      })())
+  if (resolved?.ambiguous) return resolved
+  if (!resolved) return { reason: cmd.cmd === 'send_document' ? 'not_found' : 'contact-not-found' }
+  return { resolved }
+}
+
+function documentPathExcluded(filePath) {
+  if (!PROTECT_OWN_CREDENTIALS) return false
+  const target = path.resolve(filePath)
+  const protectedDirs = [AUTH_DIR, RUN_DIR]
+  const protectedFiles = [STORE_FILE, MSGSTORE_FILE, HEARTBEAT_FILE]
+  if (protectedDirs.some((root) => target === root || pathIsInside(root, target)) || protectedFiles.includes(target)) return true
+  const components = target.split(path.sep).filter(Boolean)
+  return components.some((part) => part === 'baileys_auth' || /^baileys_auth_backup_/i.test(part))
+}
+
+function pathIsInside(root, target) {
+  const relative = path.relative(root, target)
+  return relative !== '' && relative !== '..'
+    && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+}
+
+function allowedDocumentRoots() {
+  const configured = (process.env.WA_DOCUMENT_ALLOWED_DIRS || '')
+    .split(':').map((entry) => entry.trim()).filter(Boolean)
+  const roots = configured
+  const canonical = new Set()
+  for (const root of roots) {
+    try {
+      const real = fs.realpathSync(root)
+      if (fs.statSync(real).isDirectory()) canonical.add(real)
+    } catch {}
+  }
+  return [...canonical]
+}
+
+function documentExtension(filePath) {
+  const extension = path.extname(String(filePath || '')).toLowerCase()
+  return /^\.[a-z0-9]{1,16}$/.test(extension) ? extension : ''
+}
+
+function documentMimeType(fileName) {
+  const known = {
+    '.pdf': 'application/pdf',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    '.txt': 'text/plain',
+    '.csv': 'text/csv',
+    '.zip': 'application/zip',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+  }
+  return known[documentExtension(fileName)] || 'application/octet-stream'
+}
+
+function detectedDocumentMime(bytes, fileName, requestedMime) {
+  if (bytes.subarray(0, 4).toString() === '%PDF') return 'application/pdf'
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b) return 'application/zip'
+  if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png'
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (typeof requestedMime === 'string' && requestedMime.trim()) return requestedMime.trim()
+  const byExtension = documentMimeType(fileName)
+  return byExtension
+}
+
+function documentNameBlocked(fileName) {
+  return (process.env.WA_DOCUMENT_BLOCKLIST || '').split(':').map(s => s.trim()).filter(Boolean).some(pattern => {
+    try { return new RegExp(pattern, 'i').test(fileName) } catch { return false }
+  })
+}
+
+function safeDocumentDisplayName(name, kind) {
+  const value = String(name || '')
+  return /\d{7,}|@|[\\/]/.test(value) ? (kind === 'group' ? 'Grupo' : 'Contacto') : value
+}
+
+async function readAllowedDocument(inputPath) {
+  if (typeof inputPath !== 'string' || !inputPath.trim()) return { reason: 'not-found' }
+  const requested = inputPath.trim()
+  if (documentPathExcluded(requested)) {
+    return { reason: 'blocked_name' }
+  }
+
+  let realPath
+  try { realPath = fs.realpathSync(path.resolve(requested)) }
+  catch { return { reason: 'read_error' } }
+  const configuredRoots = (process.env.WA_DOCUMENT_ALLOWED_DIRS || '').trim()
+  if (documentPathExcluded(realPath)
+      || documentNameBlocked(path.basename(realPath))
+      || (configuredRoots && !allowedDocumentRoots().some((root) => pathIsInside(root, realPath)))) {
+    return { reason: documentPathExcluded(realPath) || documentNameBlocked(path.basename(realPath)) ? 'blocked_name' : 'outside_allowed' }
+  }
+
+  let handle
+  let tempPath
+  let tempHandle
+  try {
+    const beforeOpen = fs.statSync(realPath)
+    if (!beforeOpen.isFile()) return { reason: 'read_error' }
+    const noFollow = fs.constants.O_NOFOLLOW || 0
+    const nonBlock = fs.constants.O_NONBLOCK || 0
+    handle = await fs.promises.open(realPath, fs.constants.O_RDONLY | noFollow | nonBlock)
+    // Test hook also models a parent directory being replaced immediately
+    // after open. Production has no hook unless a test explicitly installs it.
+    if (typeof globalThis.__waDocumentAfterOpen === 'function') await globalThis.__waDocumentAfterOpen(realPath)
+    const stat = await handle.stat()
+    if (!stat.isFile()) return { reason: 'read_error' }
+    let openedRealPath
+    try { openedRealPath = fs.realpathSync(path.resolve(requested)) } catch { return { reason: 'read_error' } }
+    const pathStat = fs.statSync(openedRealPath)
+    const configuredRootsNow = (process.env.WA_DOCUMENT_ALLOWED_DIRS || '').trim()
+    if (stat.dev !== pathStat.dev || stat.ino !== pathStat.ino
+        || documentPathExcluded(openedRealPath)
+        || (configuredRootsNow && !allowedDocumentRoots().some((root) => pathIsInside(root, openedRealPath)))) {
+      return { reason: documentPathExcluded(openedRealPath) ? 'blocked_name' : configuredRootsNow ? 'outside_allowed' : 'read_error' }
+    }
+    if (DOCUMENT_MAX_BYTES && stat.size > DOCUMENT_MAX_BYTES) return { reason: 'too_large', bytes: stat.size }
+    await fs.promises.mkdir(RUN_DIR, { recursive: true, mode: 0o700 })
+    await fs.promises.chmod(RUN_DIR, 0o700)
+    tempPath = path.join(RUN_DIR, `document-${process.pid}-${crypto.randomBytes(12).toString('hex')}.tmp`)
+    tempHandle = await fs.promises.open(tempPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
+    const output = fs.createWriteStream(null, { fd: tempHandle.fd, autoClose: false })
+    const hash = crypto.createHash('sha256')
+    const prefix = Buffer.alloc(8)
+    let total = 0
+    const measure = new Transform({ transform(chunk, _encoding, callback) {
+      total += chunk.length
+      if (DOCUMENT_MAX_BYTES && total > DOCUMENT_MAX_BYTES) return callback(Object.assign(new Error('document too large'), { code: 'WA_DOCUMENT_TOO_LARGE' }))
+      hash.update(chunk)
+      if (total <= prefix.length) chunk.copy(prefix, total - chunk.length)
+      else if (total - chunk.length < prefix.length) chunk.copy(prefix, Math.max(0, total - chunk.length), 0, prefix.length - (total - chunk.length))
+      callback(null, chunk)
+    } })
+    await pipeline(handle.createReadStream({ autoClose: false }), measure, output)
+    await fs.promises.chmod(tempPath, 0o600)
+    return { tempPath, tempHandle, bytes: total, sha256: hash.digest('hex'), prefix: prefix.subarray(0, Math.min(total, prefix.length)) }
+  } catch (err) {
+    if (tempPath) try { fs.rmSync(tempPath, { force: true }) } catch (err) { logger.warn({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Failed to remove document temp') }
+    if (tempHandle) try { await tempHandle.close() } catch {}
+    return { reason: err?.code === 'WA_DOCUMENT_TOO_LARGE' ? 'too_large' : 'read_error' }
+  } finally {
+    if (handle) try { await handle.close() } catch {}
+  }
+}
+
 // ── Unix socket IPC server ───────────────────────────────────────────────────
 
 function startIPC() {
   fs.mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 })
   try { fs.chmodSync(RUN_DIR, 0o700) } catch {}
+  cleanupOrphanDocumentTemps()
   try { fs.unlinkSync(SOCKET_PATH) } catch {}
   // Remove any socket left behind at the old world-reachable location so no
   // client keeps talking to a stale endpoint.
@@ -980,13 +1174,17 @@ function startIPC() {
     // closes the socket; writing to it raises EPIPE, which unhandled used to
     // kill the whole daemon.
     conn.on('error', (err) => { logger.debug({ code: err?.code }, 'IPC client went away') })
-    conn.on('data', (data) => {
+    conn.on('data', async (data) => {
       buffer += data.toString()
       const lines = buffer.split('\n')
       buffer = lines.pop()
       for (const line of lines) {
         if (!line.trim()) continue
-        handleIPCCommand(line.trim(), conn)
+        try { await handleIPCCommand(line.trim(), conn) }
+        catch (err) {
+          logger.warn({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'IPC command failed')
+          try { conn.write(JSON.stringify({ ok: false, error: 'No pude procesar la solicitud.', cause: 'read_error' }) + '\n') } catch {}
+        }
       }
     })
   })
@@ -1012,6 +1210,22 @@ async function handleIPCCommand(raw, conn) {
     return
   }
 
+  const validObject = cmd !== null && typeof cmd === 'object' && !Array.isArray(cmd) && typeof cmd.cmd === 'string'
+  const optionalStrings = ['jid', 'to', 'path', 'caption', 'expected_sha256', 'client', 'text', 'query', 'fileName', 'mimetype']
+  if (!validObject || optionalStrings.some((key) => cmd[key] !== undefined && typeof cmd[key] !== 'string')) {
+    conn.write(JSON.stringify({ ok: false, error: 'Comando IPC no válido.', cause: 'read_error' }) + '\n')
+    return
+  }
+  if (cmd.cmd === 'send' && (typeof cmd.to !== 'string' || typeof cmd.text !== 'string')) {
+    conn.write(JSON.stringify({ ok: false, error: 'Comando IPC no válido.', cause: 'read_error' }) + '\n'); return
+  }
+  if (cmd.cmd === 'send_document' && (typeof (cmd.jid ?? cmd.to) !== 'string' || typeof cmd.path !== 'string')) {
+    conn.write(JSON.stringify({ ok: false, error: 'Comando IPC no válido.', cause: 'read_error' }) + '\n'); return
+  }
+  if (!['status', 'send', 'send_document', 'search', 'list_groups_live'].includes(cmd.cmd)) {
+    conn.write(JSON.stringify({ ok: false, error: 'Comando IPC desconocido.', cause: 'read_error' }) + '\n'); return
+  }
+
   if (cmd.cmd === 'status') {
     conn.write(JSON.stringify({
       ok: true,
@@ -1033,20 +1247,18 @@ async function handleIPCCommand(raw, conn) {
     // something unexpected. Unlabelled sends record as 'unknown', which is
     // itself worth noticing.
     const auditBase = {
-      client: typeof cmd.client === 'string' ? cmd.client.slice(0, 64) : 'unknown',
+      client: typeof cmd.client === 'string' && /^[A-Za-z0-9._-]{1,32}$/.test(cmd.client) ? cmd.client : 'unknown',
       to: String(cmd.to ?? '').slice(0, 96),
       bytes: Buffer.byteLength(String(cmd.text ?? '')),
       sha8: bodyDigest(cmd.text),
     }
-    if (!sock || !connected) {
+    const guarded = guardOutbound(cmd)
+    if (guarded.reason === 'not-connected') {
       audit('send.rejected', { ...auditBase, reason: 'not-connected' })
       conn.write(JSON.stringify({ ok: false, error: 'WhatsApp not connected' }) + '\n')
       return
     }
-    // Decrypt evidence can expire even when no messages arrive. Re-evaluate
-    // before applying the send guard so stale drift does not keep blocking.
-    _recomputeDaemonState('send.guard')
-    if (daemonState === DAEMON_STATE.DRIFT_DETECTED) {
+    if (guarded.reason === 'drift') {
       conn.write(JSON.stringify({
         ok: false,
         error: 'No pude enviar porque detecté fallos en la conexión de WhatsApp. '
@@ -1057,18 +1269,12 @@ async function handleIPCCommand(raw, conn) {
       audit('send.blocked', { ...auditBase, reason: 'drift-detected' })
       return
     }
-    const resolved = cmd.jid
-      ? {
-          jid: cmd.jid,
-          displayName: cmd.jid,
-          kind: cmd.jid.endsWith('@g.us') ? 'group' : 'individual',
-        }
-      : resolveContact(cmd.to)
-    if (!resolved) {
+    if (guarded.reason === 'contact-not-found') {
       audit('send.rejected', { ...auditBase, reason: 'contact-not-found' })
       conn.write(JSON.stringify({ ok: false, error: `Contact or group "${cmd.to}" not found` }) + '\n')
       return
     }
+    const { resolved } = guarded
     try {
       const sentMsg = await sock.sendMessage(resolved.jid, { text: cmd.text })
       // Re-evaluate state after a send. A successful outbound send does NOT
@@ -1097,7 +1303,7 @@ async function handleIPCCommand(raw, conn) {
         }, 'Outbound message sent + persisted')
         saveState()
       } catch (appendErr) {
-        logger.error({ err: appendErr, jid: resolved.jid }, 'Failed to append outbound message')
+        logger.error({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(appendErr?.name || '') ? appendErr.name : 'Error' }, 'Failed to append outbound message')
       }
       conn.write(JSON.stringify({ ok: true, jid: resolved.jid, displayName: resolved.displayName, kind: resolved.kind, msgId: sentMsg?.key?.id }) + '\n')
     } catch (err) {
@@ -1114,6 +1320,98 @@ async function handleIPCCommand(raw, conn) {
         cause: 'send',
         errorClass,
       }) + '\n')
+    }
+    return
+  }
+
+  if (cmd.cmd === 'send_document') {
+    const client = typeof cmd.client === 'string' && /^[A-Za-z0-9._-]{1,32}$/.test(cmd.client) ? cmd.client : 'unknown'
+    const base = { client, bytes: null, sha256: null, mimetype: null, result: 'rejected', kind: null, jidHash: null }
+    const replyError = (cause, error) => {
+      audit('document.attempt', { ...base, result: cause, errorClass: String(cause).slice(0, 64) })
+      conn.write(JSON.stringify({ ok: false, cause, error }) + '\n')
+    }
+    const guarded = guardOutbound(cmd)
+    if (guarded.ambiguous) {
+      audit('document.attempt', { ...base, result: 'ambiguous', errorClass: 'ambiguous' })
+      conn.write(JSON.stringify({ ok: false, cause: 'ambiguous', candidates: guarded.ambiguous.map(({ name, kind }, index) => ({ name: /\d{7,}|@|[\\/]/.test(name) ? `Candidato ${index + 1}` : name, kind, index: index + 1 })) }) + '\n')
+      return
+    }
+    if (guarded.reason) {
+      const texts = {
+        drift: 'No pude enviar el documento por WhatsApp. Puedes intentarlo de nuevo',
+        not_connected: 'No pude enviar el documento por WhatsApp. Puedes intentarlo de nuevo',
+        not_found: 'No encontré el chat indicado.',
+      }
+      replyError(guarded.reason, texts[guarded.reason] || 'No pude enviar el documento por WhatsApp. Puedes intentarlo de nuevo')
+      return
+    }
+
+    const fileName = typeof cmd.fileName === 'string' && cmd.fileName ? path.basename(cmd.fileName) : path.basename(String(cmd.path || ''))
+    if (documentNameBlocked(fileName)) {
+      replyError('blocked_name', 'No está permitido enviar ese archivo.')
+      return
+    }
+    const fileResult = await readAllowedDocument(cmd.path)
+    if (fileResult.reason) {
+      const errors = {
+        outside_allowed: 'El archivo está fuera de las carpetas permitidas.',
+        blocked_name: 'No está permitido enviar ese archivo.',
+        too_large: 'El documento supera el tamaño máximo configurado.',
+        read_error: 'No encontré el archivo o no se puede leer.',
+      }
+      replyError(fileResult.reason, errors[fileResult.reason] || errors['not-found'])
+      return
+    }
+    let documentStream
+    try {
+    const sha256 = fileResult.sha256
+    base.bytes = fileResult.bytes
+    base.sha256 = sha256
+    base.mimetype = detectedDocumentMime(fileResult.prefix, fileName, cmd.mimetype)
+    base.kind = guarded.resolved.kind
+    base.jidHash = crypto.createHash('sha256').update(guarded.resolved.jid).digest('hex').slice(0, 12)
+    if (cmd.expected_sha256 !== undefined) {
+      if (typeof cmd.expected_sha256 !== 'string' || !/^[a-f\d]{64}$/i.test(cmd.expected_sha256) || cmd.expected_sha256.toLowerCase() !== sha256) {
+        replyError('sha_mismatch', 'La huella del archivo no coincide.')
+        return
+      }
+    }
+    try {
+      // Recompute connection/drift immediately before the irreversible send.
+      _recomputeDaemonState('send_document.guard')
+      if (!sock || !connected || daemonState === DAEMON_STATE.DRIFT_DETECTED) {
+        replyError(daemonState === DAEMON_STATE.DRIFT_DETECTED ? 'drift' : 'not_connected', 'No pude enviar el documento por WhatsApp. Puedes intentarlo de nuevo')
+        return
+      }
+      // Unlink while the already-open descriptor remains valid. Baileys reads
+      // this stream directly; no pathname can be swapped after verification.
+      if (typeof globalThis.__waDocumentBeforeSend === 'function') await globalThis.__waDocumentBeforeSend(fileResult.tempPath)
+      fs.unlinkSync(fileResult.tempPath)
+      documentStream = fs.createReadStream(null, { fd: fileResult.tempHandle.fd, start: 0, autoClose: false })
+      const payload = { document: { stream: documentStream }, fileName, mimetype: base.mimetype, ...(typeof cmd.caption === 'string' && cmd.caption ? { caption: cmd.caption } : {}) }
+      const sentMsg = await sock.sendMessage(guarded.resolved.jid, payload)
+      recentSuccessfulSends.push(Date.now())
+      _recomputeDaemonState('send.success')
+      if (sentMsg?.key?.id && sentMsg.message) { rememberMessage(sentMsg.key, sentMsg.message); saveMessageStore() }
+      const vaultText = `[documento: ${fileName}]${cmd.caption ? ` ${cmd.caption}` : ''}`
+      try {
+        appendMessage(guarded.resolved.jid, SENDER_NAME, vaultText, Math.floor(Date.now() / 1000))
+        lastOutboundAt = new Date().toISOString(); saveState()
+      } catch (appendErr) { logger.error({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(appendErr?.name || '') ? appendErr.name : 'Error' }, 'Failed to append outbound document') }
+      base.result = 'sent'
+      audit('document.attempt', base)
+      conn.write(JSON.stringify({ ok: true, msgId: sentMsg?.key?.id, bytes: fileResult.bytes, sha256, displayName: safeDocumentDisplayName(guarded.resolved.displayName, guarded.resolved.kind), kind: guarded.resolved.kind }) + '\n')
+    } catch (err) {
+      base.result = 'failed'
+      base.errorClass = typeof err?.name === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(err.name) ? err.name : 'Error'
+      audit('document.attempt', base)
+      conn.write(JSON.stringify({ ok: false, error: 'No pude enviar el documento por WhatsApp. Puedes intentarlo de nuevo', cause: 'send_failed' }) + '\n')
+    }
+    } finally {
+      try { documentStream?.destroy() } catch {}
+      try { fs.rmSync(fileResult.tempPath, { force: true }) } catch (err) { logger.warn({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Failed to remove document temp') }
+      try { await fileResult.tempHandle.close() } catch {}
     }
     return
   }

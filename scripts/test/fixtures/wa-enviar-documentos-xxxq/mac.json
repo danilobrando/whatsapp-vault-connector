@@ -1,0 +1,57 @@
+{
+  "status": "done",
+  "cell": "S3-1057 AC-006, Mac de Danny, conector feat/3.1.3-send-document (R4, paquete 898e54e9), teléfono de prueba; destinatario: teléfono personal de Danny (redactado)",
+  "date": "2026-12-04",
+  "channel": "MCP whatsapp_send_document por stdio contra la instancia de prueba (sin Claude de System 3 en medio; la conversación es de S3-1062)",
+  "cases": [
+    {
+      "kind": "match",
+      "tRel": "+0s",
+      "file": "prueba-s3-1057.pdf (PDF sintético)",
+      "bytes": 403,
+      "sha256Before": "2e9f91b2312d38edf97c6ac8932620fa4a9d4fe077dfe122d713fd79fe01c580",
+      "sha256Sent": "2e9f91b2312d38edf97c6ac8932620fa4a9d4fe077dfe122d713fd79fe01c580",
+      "ipc": {
+        "ok": true
+      },
+      "mcp": {
+        "isError": false,
+        "text": "Envié Contacto."
+      },
+      "audit": {
+        "result": "sent",
+        "mimetype": "application/pdf"
+      },
+      "phone": {
+        "received": true,
+        "observedBy": "Danny, mensaje en esta sesión: «recibí prueba-s3-1057.pdf solamente»"
+      }
+    },
+    {
+      "kind": "changed",
+      "tRel": "+1s",
+      "file": "mismo PDF con 1 byte cambiado tras tomar la huella",
+      "bytes": 403,
+      "sha256Approved": "2e9f91b2312d38edf97c6ac8932620fa4a9d4fe077dfe122d713fd79fe01c580",
+      "sha256Now": "1d88cca0fe232a67b4f187c9c155f063031899054ad869d642968fbb52fbbcea",
+      "ipc": {
+        "ok": false,
+        "cause": "sha_mismatch"
+      },
+      "mcp": {
+        "isError": true,
+        "text": "La huella del archivo no coincide."
+      },
+      "audit": {
+        "result": "sha_mismatch"
+      },
+      "phone": {
+        "received": false,
+        "observedBy": "Danny: solo llegó el del caso 1"
+      }
+    }
+  ],
+  "notes": [
+    "El texto de éxito del MCP dice «Envié Contacto.» sin el nombre del archivo: diferencia con la frase de la ficha, va como P2 en la siguiente ronda."
+  ]
+}
