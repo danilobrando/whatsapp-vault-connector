@@ -216,6 +216,9 @@ const logger = pino({
 
 let sock = null
 let offlineGuard = null
+let undecryptableAckGuard = null
+let undecryptableAcksTotal = 0
+let undecryptableAcksFailed = 0
 const retiringSockets = new Map()
 let offlineNodesSeen = 0
 let lastOfflineProgressAt = null
@@ -1324,6 +1327,58 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
 }
 // <<< offline-buffer
 
+// >>> undecryptable-ack
+// Baileys 6.7.24 sends a retry receipt for CIPHERTEXT but omits the original
+// message ACK. Its info log is emitted only after sendNode(receipt) resolves.
+function protectUndecryptableAck(baseLogger, { env = process.env, current = () => true, report = () => {} } = {}) {
+  let socket = null
+  let active = true
+  const previous = new Map()
+  const enabled = env.WA_UNDECRYPTABLE_ACK !== '0'
+  const record = (failed) => { try { report(failed) } catch { /* logging must not reject the ACK task */ } }
+  const ack = (attrs) => {
+    if (!enabled || !active || !current() || !socket || !attrs?.id || !attrs?.from || attrs.from === 'status@broadcast') return
+    Promise.resolve().then(() => {
+      if (!active || !current() || !socket) return false
+      return Promise.resolve(socket.sendMessageAck({ tag: 'message', attrs }, 500)).then(() => true)
+    }).then((sent) => { if (sent) record(false) }).catch(() => { record(true) })
+  }
+  const wrap = (target) => new Proxy(target, {
+    get(object, property) {
+      if (property === 'child') return (...args) => wrap(object.child(...args))
+      if (property === 'info' || property === 'debug') return (...args) => {
+        // Preserve the real logger's level and methods; inspect arguments even
+        // when pino suppresses this call at level warn.
+        try {
+          const [fields, message] = args
+          if (active && property === 'info' && message === 'sent retry receipt') {
+            const attrs = fields?.msgAttrs
+            if (attrs?.id && attrs?.from) {
+              previous.delete(attrs.id)
+              previous.set(attrs.id, { ...attrs })
+              if (previous.size > 500) previous.delete(previous.keys().next().value)
+              ack({ ...attrs })
+            }
+          } else if (active && property === 'debug' && message === 'reached retry limit, clearing') {
+            const attrs = previous.get(fields?.msgId)
+            if (attrs) { previous.delete(fields.msgId); ack(attrs) }
+          }
+        } catch { /* A changed log payload must never interrupt Baileys. */ }
+        return object[property](...args)
+      }
+      const value = Reflect.get(object, property, object)
+      return typeof value === 'function' ? value.bind(object) : value
+    },
+    set(object, property, value) { return Reflect.set(object, property, value, object) },
+  })
+  return {
+    logger: enabled ? wrap(baseLogger) : baseLogger,
+    setSocket(value) { socket = value },
+    close() { active = false; previous.clear(); socket = null },
+  }
+}
+// <<< undecryptable-ack
+
 // Forced flushes can split Baileys history and app state batches; that remains
 // an accepted limit until Baileys exposes a safe sync completion barrier.
 // Status ACK ownership is specific to Baileys 6.7.24; a future version with
@@ -1332,6 +1387,7 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
 // admitted before close. A single unref'ed grace timer performs the final drain.
 function retireSocket(oldSock, guard) {
   if (!oldSock || retiringSockets.has(oldSock)) return
+  undecryptableAckGuard?.close()
   guard?.close()
   guard?.flush()
   // Named one by one: Baileys' `ev` is a facade without eventNames(), and its
@@ -1415,11 +1471,24 @@ async function _connect() {
   }
 
   const baileysLogger = pino({ level: 'warn' })
+  // Keep the hook optional: a logger or socket API change must not prevent a
+  // connection. The logger passed to this socket is the one we wrap.
+  try {
+    undecryptableAckGuard = protectUndecryptableAck(baileysLogger, {
+      current: () => sock === observedAckSocket && Boolean(sock?.ws?.isOpen),
+      report: (failed) => {
+        undecryptableAcksTotal++
+        if (failed) undecryptableAcksFailed++
+        logger[failed ? 'warn' : 'info']({ undecryptableAcksTotal, undecryptableAcksFailed }, 'Undecryptable message ACK result')
+      },
+    })
+  } catch { undecryptableAckGuard = null }
+  let observedAckSocket = null
 
   sock = makeWASocket({
     version,
     auth: state,
-    logger: baileysLogger,
+    logger: undecryptableAckGuard?.logger || baileysLogger,
     printQRInTerminal: false,
     syncFullHistory: false,
     markOnlineOnConnect: false,
@@ -1450,6 +1519,9 @@ async function _connect() {
     },
   })
   offlineGuard = protectOfflineBuffer(sock, { log: (fields, message) => logger.info(fields, message) })
+  observedAckSocket = sock
+  undecryptableAckGuard?.setSocket(sock)
+  const thisAckGuard = undecryptableAckGuard
   const thisGuard = offlineGuard
   // Baileys' private offline processor cannot be repaired here. Count received
   // offline nodes separately from consumer progress to expose a stuck queue.
@@ -1599,6 +1671,7 @@ async function _connect() {
     if (connection === 'close') {
       // Drain only; _connect() retires the socket, so its creds.update stays live.
       thisGuard.close()
+      thisAckGuard?.close()
       connected = false
       recentReconnects.push(Date.now())
       _recomputeDaemonState('connection.close')
@@ -1672,6 +1745,8 @@ function startPeriodicTasks() {
       ...inboundHealth(),
       secondsBuffered: offlineGuard?.health().secondsBuffered || 0,
       forcedFlushes: forcedFlushesTotal + (offlineGuard?.health().forcedFlushes || 0),
+      undecryptableAcksTotal,
+      undecryptableAcksFailed,
       offlineNodesSeen,
       lastOfflineProgressAt,
       messageStoreSize: messageStore.size,
