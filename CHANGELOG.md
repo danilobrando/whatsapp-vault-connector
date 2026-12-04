@@ -13,6 +13,7 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 - Transactional upgrades with rollback, a Baileys downgrade guard that lets the supported 6.17.x → 6.7.22+ migration through after a session backup, compatibility with older clone updaters, and a separate MCP package.
 
 ### Fixed
+- After Baileys 6.7.24 processes a decryptable message and sends its receipt, the daemon ACKs the original message stanza once. `WA_GENERAL_ACK=0` disables this behavior; retry NACKs remain unchanged.
 - On Baileys 6.7.24, the macOS daemon now acknowledges the original stanza when a message from a linked device decrypts in a LID chat and its sender receipt lacks a recipient. Set `WA_LID_SENDER_ACK=0` to disable this workaround.
 - The daemon (on Baileys 6.7.24; not `sync.mjs` or Windows) now acknowledges the original message after a failed decryption retry receipt, including at the retry limit; `WA_UNDECRYPTABLE_ACK=0` disables the workaround.
 - WhatsApp rejected every connection with code 405 from 2026-11-30 19:14 because the web version Baileys publishes had fallen behind. The daemon, `sync.mjs` and the Windows adapter now announce `WA_WEB_VERSION` if set, otherwise the revision web.whatsapp.com serves (5 s limit, `WA_WEB_VERSION_TIMEOUT_MS`), otherwise Baileys' version, and the daemon and sync log which one they used and why.

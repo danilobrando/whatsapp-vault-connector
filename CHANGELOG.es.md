@@ -10,6 +10,7 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 - Actualizaciones transaccionales con rollback, guarda para bajar Baileys que deja pasar la migración prevista 6.17.x → 6.7.22+ después de respaldar la sesión, compatibilidad con actualizadores viejos de clon y paquete MCP separado.
 
 ### Corregido
+- Después de que Baileys 6.7.24 procesa un mensaje descifrable y envía su recibo, el daemon acusa una sola vez la estrofa original. `WA_GENERAL_ACK=0` lo desactiva; los NACK de reintento no cambian.
 - Con Baileys 6.7.24, el daemon de macOS acusa la estrofa original cuando descifra un mensaje propio de otro dispositivo en un chat LID y el recibo `sender` sale sin destinatario. Se desactiva con `WA_LID_SENDER_ACK=0`.
 - El daemon (con Baileys 6.7.24; no `sync.mjs` ni Windows) ahora acusa el mensaje original después del recibo de reintento por fallo de descifrado, incluso al llegar al límite; `WA_UNDECRYPTABLE_ACK=0` desactiva el arreglo.
 - WhatsApp rechazó toda conexión con el código 405 desde el 30-nov a las 19:14, porque la versión web que publica Baileys quedó atrás. El daemon, `sync.mjs` y el adaptador de Windows anuncian ahora `WA_WEB_VERSION` si está definida; si no, la revisión que sirve web.whatsapp.com (tope de 5 s, `WA_WEB_VERSION_TIMEOUT_MS`); y si no, la de Baileys. El daemon y sync registran cuál usaron y por qué.
