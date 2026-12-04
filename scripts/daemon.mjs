@@ -219,6 +219,8 @@ let offlineGuard = null
 let undecryptableAckGuard = null
 let undecryptableAcksTotal = 0
 let undecryptableAcksFailed = 0
+let lidSenderAcksTotal = 0
+let lidSenderAcksFailed = 0
 const retiringSockets = new Map()
 let offlineNodesSeen = 0
 let lastOfflineProgressAt = null
@@ -1330,18 +1332,38 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
 // >>> undecryptable-ack
 // Baileys 6.7.24 sends a retry receipt for CIPHERTEXT but omits the original
 // message ACK. Its info log is emitted only after sendNode(receipt) resolves.
-function protectUndecryptableAck(baseLogger, { env = process.env, current = () => true, report = () => {} } = {}) {
+function protectUndecryptableAck(baseLogger, { env = process.env, current = () => true, report = () => {}, reportLid = () => {} } = {}) {
   let socket = null
   let active = true
   const previous = new Map()
+  const lidOriginals = new Map()
   const enabled = env.WA_UNDECRYPTABLE_ACK !== '0'
-  const record = (failed) => { try { report(failed) } catch { /* logging must not reject the ACK task */ } }
-  const ack = (attrs) => {
-    if (!enabled || !active || !current() || !socket || !attrs?.id || !attrs?.from || attrs.from === 'status@broadcast') return
+  const lidEnabled = env.WA_LID_SENDER_ACK !== '0'
+  const remember = (map, attrs) => {
+    map.delete(attrs.id)
+    map.set(attrs.id, { ...attrs })
+    if (map.size > 500) map.delete(map.keys().next().value)
+  }
+  const onMessage = (node) => {
+    const attrs = node?.attrs
+    const chat = attrs?.recipient || attrs?.from
+    if (active && node?.tag === 'message' && attrs?.id && attrs.from && typeof chat === 'string' && chat.endsWith('@lid')) {
+      // The receipt names only id and chat. If two stanzas share both but not
+      // their sender, acknowledging one could name the other: acknowledge none.
+      const known = lidOriginals.get(attrs.id)
+      const same = !known || (known.from === attrs.from && known.participant === attrs.participant && known.recipient === attrs.recipient)
+      remember(lidOriginals, same ? attrs : { id: attrs.id })
+    }
+  }
+  const ack = (attrs, errorCode, reportResult) => {
+    if (!active || !current() || !socket || !attrs?.id || !attrs?.from || attrs.from === 'status@broadcast') return
+    // sendReceipt logs immediately before sendNode, which submits its frame
+    // synchronously in 6.7.24. This microtask submits the ACK after that frame.
     Promise.resolve().then(() => {
       if (!active || !current() || !socket) return false
-      return Promise.resolve(socket.sendMessageAck({ tag: 'message', attrs }, 500)).then(() => true)
-    }).then((sent) => { if (sent) record(false) }).catch(() => { record(true) })
+      return Promise.resolve(socket.sendMessageAck({ tag: 'message', attrs }, errorCode)).then(() => true)
+    }).then(sent => { if (sent) reportResult(false) }, () => reportResult(true))
+      .catch(() => { /* logging must not reject the ACK task */ })
   }
   const wrap = (target) => new Proxy(target, {
     get(object, property) {
@@ -1351,17 +1373,25 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
         // when pino suppresses this call at level warn.
         try {
           const [fields, message] = args
-          if (active && property === 'info' && message === 'sent retry receipt') {
+          if (active && enabled && property === 'info' && message === 'sent retry receipt') {
             const attrs = fields?.msgAttrs
             if (attrs?.id && attrs?.from) {
-              previous.delete(attrs.id)
-              previous.set(attrs.id, { ...attrs })
-              if (previous.size > 500) previous.delete(previous.keys().next().value)
-              ack({ ...attrs })
+              remember(previous, attrs)
+              ack(previous.get(attrs.id), 500, report)
             }
-          } else if (active && property === 'debug' && message === 'reached retry limit, clearing') {
+          } else if (active && enabled && property === 'debug' && message === 'reached retry limit, clearing') {
             const attrs = previous.get(fields?.msgId)
-            if (attrs) { previous.delete(fields.msgId); ack(attrs) }
+            if (attrs) { previous.delete(fields.msgId); ack(attrs, 500, report) }
+          } else if (active && lidEnabled && property === 'debug' && message === 'sending receipt for messages') {
+            const receipt = fields?.attrs
+            if (receipt?.type === 'sender' && receipt.recipient == null && receipt.to?.endsWith('@lid') &&
+                Array.isArray(fields.messageIds) && fields.messageIds[0] === receipt.id) {
+              const attrs = lidOriginals.get(receipt.id)
+              if (attrs && (attrs.recipient || attrs.from) === receipt.to) {
+                lidOriginals.delete(receipt.id)
+                ack(attrs, undefined, reportLid)
+              }
+            }
           }
         } catch { /* A changed log payload must never interrupt Baileys. */ }
         return object[property](...args)
@@ -1372,9 +1402,22 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
     set(object, property, value) { return Reflect.set(object, property, value, object) },
   })
   return {
-    logger: enabled ? wrap(baseLogger) : baseLogger,
-    setSocket(value) { socket = value },
-    close() { active = false; previous.clear(); socket = null },
+    logger: enabled || lidEnabled ? wrap(baseLogger) : baseLogger,
+    setSocket(value) {
+      socket = value
+      if (lidEnabled && socket?.ws?.off) {
+        try { socket.ws.on('CB:message', onMessage) } catch { /* optional hook */ }
+      }
+    },
+    close() {
+      active = false
+      if (lidEnabled) {
+        try { socket?.ws?.off?.('CB:message', onMessage) } catch { /* optional hook */ }
+      }
+      lidOriginals.clear()
+      previous.clear()
+      socket = null
+    },
   }
 }
 // <<< undecryptable-ack
@@ -1480,6 +1523,11 @@ async function _connect() {
         undecryptableAcksTotal++
         if (failed) undecryptableAcksFailed++
         logger[failed ? 'warn' : 'info']({ undecryptableAcksTotal, undecryptableAcksFailed }, 'Undecryptable message ACK result')
+      },
+      reportLid: (failed) => {
+        lidSenderAcksTotal++
+        if (failed) lidSenderAcksFailed++
+        logger[failed ? 'warn' : 'info']({ lidSenderAcksTotal, lidSenderAcksFailed }, 'LID sender message ACK result')
       },
     })
   } catch { undecryptableAckGuard = null }
@@ -1747,6 +1795,8 @@ function startPeriodicTasks() {
       forcedFlushes: forcedFlushesTotal + (offlineGuard?.health().forcedFlushes || 0),
       undecryptableAcksTotal,
       undecryptableAcksFailed,
+      lidSenderAcksTotal,
+      lidSenderAcksFailed,
       offlineNodesSeen,
       lastOfflineProgressAt,
       messageStoreSize: messageStore.size,

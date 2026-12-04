@@ -24,15 +24,20 @@ export const fetchLatestBaileysVersion = async () => ({ version: [2, 3000, 1] })
 let serial = 0
 const evs = []
 const msg = (id) => ({ key: { id, remoteJid: '10001@s.whatsapp.net', fromMe: false }, message: { conversation: 'synthetic ' + id }, messageTimestamp: 1, pushName: 'Fixture' })
-function makeWASocket() {
+function makeWASocket({ logger }) {
   const n = ++serial
   // The REAL buffer: its ev is a facade, not an EventEmitter.
   const ev = makeEventBuffer({ debug() {}, trace() {}, info() {}, warn() {}, error() {} })
   evs.push(ev)
-  const ws = new EventEmitter()
-  const sock = { ev, ws, user: { id: 'self@s.whatsapp.net' }, end() {}, sendMessageAck: async () => {} }
+  const ws = Object.assign(new EventEmitter(), { isOpen: true })
+  const sock = { ev, ws, user: { id: 'self@s.whatsapp.net' }, end() {}, async sendMessageAck() {
+    if (n === 2) throw Error('synthetic write failure')
+  } }
   setTimeout(() => {
     ev.emit('connection.update', { connection: 'open' })
+    const original = { id: 'ack-fixture-' + n, from: 'self:2@s.whatsapp.net', recipient: 'fixture@lid' }
+    ws.emit('CB:message', { tag: 'message', attrs: original })
+    logger.debug({ attrs: { id: original.id, type: 'sender', to: original.recipient }, messageIds: [original.id] }, 'sending receipt for messages')
     ev.buffer()
     if (n === 1) {
       ev.emit('messaging-history.set', { chats: [], contacts: [], messages: Array.from({ length: 201 }, (_, i) => msg('id' + i)), syncType: 2 })
@@ -74,6 +79,7 @@ test('daemon consumers persist 201 IDs once, two reconnects, closing work and SI
     if (name !== 'daemon.mjs') fs.copyFileSync(path.join(scripts, name), path.join(install, name))
   }
   let daemonSource = fs.readFileSync(path.join(scripts, 'daemon.mjs'), 'utf8')
+  daemonSource = daemonSource.replace('const HEARTBEAT_INTERVAL_MS = 10_000', 'const HEARTBEAT_INTERVAL_MS = 100')
   if (process.env.R2_MUTANT === 'no-consumer') daemonSource = daemonSource.replace('    let appended = 0\n', '    return 0\n    let appended = 0\n')
   if (process.env.R2_MUTANT === 'no-dedup') daemonSource = daemonSource.replace('if (!msgId || isProcessed(jid, msgId)) continue', 'if (!msgId) continue')
   if (process.env.R2_MUTANT === 'no-grace') daemonSource = daemonSource.replace('  const timer = setTimeout(finish, 10_000)', '  const timer = setTimeout(finish, 0)')
@@ -83,7 +89,7 @@ test('daemon consumers persist 201 IDs once, two reconnects, closing work and SI
   fs.symlinkSync(path.join(scripts, 'node_modules'), path.join(install, 'node_modules'), 'dir')
   const loader = path.join(dir, 'loader.mjs')
   fs.writeFileSync(loader, `export async function resolve(specifier, context, nextResolve) {\n  if (specifier === '@whiskeysockets/baileys') return { url: 'data:text/javascript,' + encodeURIComponent(${JSON.stringify(fakeBaileys)}), shortCircuit: true }\n  return nextResolve(specifier, context)\n}`)
-  const env = { ...process.env, VAULT_ROOT: dir, WA_INBOX_PATH: path.join(dir, 'inbox'), WA_SOCKET_PATH: path.join(dir, 'daemon.sock'), WA_LEGACY_SOCKET_PATH: path.join(dir, 'legacy.sock'), WA_WEB_VERSION: '2.3000.1' }
+  const env = { ...process.env, VAULT_ROOT: dir, WA_INBOX_PATH: path.join(dir, 'inbox'), WA_SOCKET_PATH: path.join(dir, 'daemon.sock'), WA_LEGACY_SOCKET_PATH: path.join(dir, 'legacy.sock'), WA_WEB_VERSION: '2.3000.1', WA_LID_SENDER_ACK: '1' }
   const child = spawn(process.execPath, ['--experimental-loader', loader, path.join(install, 'daemon.mjs')], { cwd: install, env, stdio: ['ignore', 'pipe', 'pipe'] })
   let stderr = ''
   child.stderr.on('data', d => { stderr += d })
@@ -96,6 +102,14 @@ test('daemon consumers persist 201 IDs once, two reconnects, closing work and SI
     const log = fs.readFileSync(path.join(install, 'logs/daemon.log'), 'utf8')
     assert.equal((log.match(/Connected to WhatsApp/g) || []).length, 3)
     assert.doesNotMatch(log, /is not a function/)
+    const ackLogs = log.split('\n').filter(line => line.includes('LID sender message ACK result'))
+    assert.doesNotMatch(ackLogs.join('\n'), /ack-fixture-|@lid|@s\.whatsapp\.net/)
+    assert.deepEqual(ackLogs.map(line => {
+      const { lidSenderAcksTotal, lidSenderAcksFailed } = JSON.parse(line)
+      return [lidSenderAcksTotal, lidSenderAcksFailed]
+    }), [[1, 0], [2, 1], [3, 1]])
+    const health = JSON.parse(fs.readFileSync(path.join(install, '.daemon_heartbeat'), 'utf8'))
+    assert.deepEqual([health.lidSenderAcksTotal, health.lidSenderAcksFailed], [3, 1])
     const files = fs.readdirSync(path.join(dir, 'inbox')).filter(f => f.endsWith('.md'))
     assert.equal(files.length, 1)
     const content = fs.readFileSync(path.join(dir, 'inbox', files[0]), 'utf8')
