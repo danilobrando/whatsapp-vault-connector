@@ -25,6 +25,19 @@ description: |
 
 # whatsapp-connector
 
+## Incoming decryption failures
+
+If daemon status or `wa-fix doctor` reports many incoming decryption failures,
+explain in plain language: “Some messages arriving can't be read; I'm repairing
+it. You can keep sending.” Incoming failures do not establish that outbound
+sending is broken. Never run `repair`, delete sessions, or alter credentials
+because of these failures alone. Baileys checks and replenishes the server
+pre-key inventory when appropriate. If the rate has not fallen after 15 minutes
+from the repair attempt, explain that the issue persists and ask whether the
+user wants to relink. Wait for an explicit yes before any relink or repair.
+Status may show individual/group and a short pseudonymous fingerprint; never
+repeat a full JID or phone number from diagnostics.
+
 Two jobs: get it installed, and keep it honest afterwards. Both start the same
 way — find out whether it is already installed.
 

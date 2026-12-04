@@ -215,6 +215,7 @@ const logger = pino({
 // ── State ────────────────────────────────────────────────────────────────────
 
 let sock = null
+let connectionGeneration = 0
 let offlineGuard = null
 let undecryptableAckGuard = null
 let undecryptableAcksTotal = 0
@@ -279,8 +280,13 @@ let ownJidBare = null          // our own number, resolved on connect
 // and would raise a false alarm on its first quiet night. Persisted, so it
 // survives the frequent watchdog restarts.
 let signalSince = null
+let lastPreKeyRepairAt = 0
+let preKeyRepairBaseline = 0
+let preKeyRepairBaselineStart = 0
+let preKeyRepairOutcome = null
+let decryptFingerprintKey = crypto.randomBytes(32)
 const inboundRing = []         // [{ts, jid}] real inbound, pruned to 24h
-const decryptFailRing = []     // [{ts, jid, reason}] Signal failures, pruned to 24h
+const decryptFailRing = []     // [{ts, chat, kind, reason, grace}] Signal failures, pruned to 24h
 const RING_WINDOW_MS = 24 * 60 * 60 * 1000
 
 // Bare number/id of a jid: "PHONE_NUMBER@s.whatsapp.net" -> "PHONE_NUMBER"
@@ -330,7 +336,10 @@ const DECRYPT_GRACE_MS = Number(process.env.WA_DECRYPT_GRACE_MS || 180000)
 function pushDecryptFail(jid, reason) {
   const now = Date.now()
   const grace = (now - new Date(startedAt).getTime()) < DECRYPT_GRACE_MS
-  decryptFailRing.push({ ts: now, jid: jidBare(jid), reason: String(reason || 'unknown'), grace })
+  const bare = jidBare(jid)
+  const kind = String(jid || '').endsWith('@g.us') ? 'group' : 'individual'
+  const chat = crypto.createHmac('sha256', decryptFingerprintKey).update(`${kind}:${bare}`).digest('hex').slice(0, 10)
+  decryptFailRing.push({ ts: now, chat, kind, fingerprintVersion: 2, reason: String(reason || 'unknown'), grace })
 }
 
 // Steady-state rate: what the drift verdict is allowed to see.
@@ -361,9 +370,27 @@ function countSince(ring, ms) {
   return n
 }
 
+function countDecryptBetween(start, end) {
+  return decryptFailRing.filter(e => !e.grace && e.ts >= start && e.ts < end).length
+}
+
+function countDecryptAfter(start, end) {
+  return decryptFailRing.filter(e => !e.grace && e.ts > start && e.ts < end).length
+}
+
 // Health snapshot shared by the heartbeat file and the IPC status response, so
 // both surfaces can never disagree about what "healthy" means.
 function inboundHealth() {
+  if (preKeyRepairOutcome?.ok && !preKeyRepairOutcome.evaluated && Date.now() >= preKeyRepairOutcome.at + 15 * 60 * 1000) {
+    const posterior = countDecryptAfter(preKeyRepairOutcome.at, preKeyRepairOutcome.at + 15 * 60 * 1000)
+    preKeyRepairOutcome = { ...preKeyRepairOutcome, evaluated: true, rateAfter: posterior,
+      needsQuestion: posterior > 0 && posterior >= preKeyRepairBaseline }
+    try { saveState() } catch { /* status must remain available */ }
+  }
+  if (preKeyRepairOutcome?.needsQuestion && Date.now() > preKeyRepairOutcome.at + 30 * 60 * 1000) {
+    preKeyRepairOutcome = { ...preKeyRepairOutcome, needsQuestion: false }
+    try { saveState() } catch { /* status must remain available */ }
+  }
   // Silence is measured from the most recent real inbound, or from the first
   // observed signal / daemon start when no real inbound has arrived yet.
   const quietOrigin = lastInboundRealAt || signalSince || startedAt
@@ -382,6 +409,9 @@ function inboundHealth() {
     decryptFail1h: countSince(decryptFailRing, 60 * 60 * 1000),
     decryptFail1hSteady: countDecryptSteady(60 * 60 * 1000),
     decryptFail24h: decryptFailRing.length,
+    decryptReceptionDegraded: countDecryptSteady(60 * 60 * 1000) >= DRIFT_DECRYPT_1H,
+    preKeyRepairNeedsRelinkQuestion: Boolean(preKeyRepairOutcome?.needsQuestion && Date.now() <= preKeyRepairOutcome.at + 30 * 60 * 1000),
+    decryptFailureChats1h: [...new Map(decryptFailRing.filter(e => e.ts >= Date.now() - 3600000 && !e.grace).map(e => [`${e.kind}:${e.chat}`, { kind: e.kind, fingerprint: e.chat }])).values()],
     daemonStartedAt: startedAt,
     disconnectedSince,
     signalSince,
@@ -435,7 +465,7 @@ const DRIFT_RECONNECT_THRESHOLD = 4
 // Drift requires POSITIVE evidence that messages are not getting through:
 // undecryptable messages piling up. A long inbound silence stays visible in
 // health checks, but alone it does not prove a failure and must not block sends.
-const DRIFT_DECRYPT_1H = 30              // matches wa-fix.py's FAIL threshold
+const DRIFT_DECRYPT_1H = 10              // reception degradation notice threshold
 const recentReconnects = []  // array of unix ms timestamps
 const recentSuccessfulSends = []  // array of unix ms timestamps
 
@@ -453,13 +483,11 @@ function _recomputeDaemonState(reason) {
   // Positive evidence that the Signal session is broken.
   // Steady-state only: post-restart renegotiation churn must not read as drift.
   const decrypt1h = countDecryptSteady(60 * 60 * 1000)
-  const driftEvidence = decrypt1h >= DRIFT_DECRYPT_1H ? `decryptFail1h=${decrypt1h}` : null
+  const driftEvidence = null // Inbound decryption failures do not establish outbound failure.
 
   let next = daemonState
   if (!connected) {
     next = DAEMON_STATE.RECONNECTING
-  } else if (driftEvidence) {
-    next = DAEMON_STATE.DRIFT_DETECTED
   } else if (recentReconnects.length >= DRIFT_RECONNECT_THRESHOLD) {
     // Churning, but nothing proves messages are failing. Surfaced, not blocking:
     // refusing sends here would punish the user for a flaky network.
@@ -720,6 +748,10 @@ function loadState() {
       lastInboundRealAt = raw.lastInboundRealAt || null
       lastOwnEchoAt = raw.lastOwnEchoAt || null
       lastOutboundAt = raw.lastOutboundAt || null
+      lastPreKeyRepairAt = Number(raw.lastPreKeyRepairAt || 0)
+      preKeyRepairBaseline = Number(raw.preKeyRepairBaseline || 0)
+      preKeyRepairBaselineStart = Number(raw.preKeyRepairBaselineStart || 0)
+      preKeyRepairOutcome = raw.preKeyRepairOutcome || null
       const cutoff = Date.now() - RING_WINDOW_MS
       for (const e of raw.inboundRing || []) if (e && e.ts > cutoff) inboundRing.push(e)
       // Backfill the grace flag on entries recorded before it existed, using the
@@ -734,7 +766,7 @@ function loadState() {
         if (e.grace === undefined) {
           e.grace = Math.abs(e.ts - startMs) < DECRYPT_GRACE_MS
         }
-        decryptFailRing.push(e)
+        if (e.fingerprintVersion === 2) decryptFailRing.push(e)
       }
       return
     } catch { /* corrupt — start fresh */ }
@@ -756,7 +788,46 @@ function saveState() {
     lastOutboundAt,
     inboundRing,
     decryptFailRing,
+    lastPreKeyRepairAt,
+    preKeyRepairBaseline,
+    preKeyRepairBaselineStart,
+    preKeyRepairOutcome,
   }), 'utf8')
+}
+
+// Baileys 6.7.24 checks the actual server inventory and uploads only when it
+// falls below its own operational threshold. Persist the throttle in existing
+// daemon state so a restart cannot turn one incident into heartbeat retries.
+async function maybeRepairPreKeys() {
+  const repairSocket = sock
+  const repairGeneration = connectionGeneration
+  if (!connected || !repairSocket || Date.now() - lastPreKeyRepairAt < 6 * 60 * 60 * 1000) return
+  const recent = decryptFailRing.filter(e => !e.grace && e.ts >= Date.now() - 60 * 60 * 1000)
+  const invalid = recent.filter(e => /Invalid PreKey ID/i.test(e.reason)).length
+  if (invalid < 10 || invalid <= recent.length / 2) return
+  if (typeof repairSocket.uploadPreKeys !== 'function') {
+    logger.warn({ failures: recent.length, invalidPreKey: invalid }, 'Pre-key repair API unavailable')
+    return
+  }
+  const attemptedAt = Date.now()
+  const rateBefore = countDecryptSteady(60 * 60 * 1000)
+  preKeyRepairBaselineStart = attemptedAt - 30 * 60 * 1000
+  preKeyRepairBaseline = countDecryptBetween(preKeyRepairBaselineStart, attemptedAt - 15 * 60 * 1000)
+  preKeyRepairOutcome = { at: attemptedAt, ok: false, evaluated: false }
+  if (!connected || sock !== repairSocket || connectionGeneration !== repairGeneration || !repairSocket.ws?.isOpen) return
+  lastPreKeyRepairAt = attemptedAt
+  saveState()
+  const started = Date.now()
+  try {
+    await repairSocket.uploadPreKeys()
+    if (!connected || sock !== repairSocket || connectionGeneration !== repairGeneration || !repairSocket.ws?.isOpen) throw new Error('Socket closed during pre-key upload')
+    preKeyRepairOutcome = { at: attemptedAt, ok: true, evaluated: false, rateBefore }
+    logger.info({ trigger: 'invalid-prekey-majority', failures: recent.length, invalidPreKey: invalid, rateBefore, durationMs: Date.now() - started }, 'Pre-key batch uploaded')
+  } catch (err) {
+    preKeyRepairOutcome = { at: attemptedAt, ok: false, evaluated: true, rateBefore }
+    logger.warn({ trigger: 'invalid-prekey-majority', failures: recent.length, invalidPreKey: invalid, rateBefore, durationMs: Date.now() - started, errorClass: err?.name || 'Error' }, 'Pre-key repair failed')
+  }
+  saveState()
 }
 
 function isProcessed(jid, msgId) {
@@ -1046,17 +1117,6 @@ async function handleIPCCommand(raw, conn) {
     // Decrypt evidence can expire even when no messages arrive. Re-evaluate
     // before applying the send guard so stale drift does not keep blocking.
     _recomputeDaemonState('send.guard')
-    if (daemonState === DAEMON_STATE.DRIFT_DETECTED) {
-      conn.write(JSON.stringify({
-        ok: false,
-        error: 'No pude enviar porque detecté fallos en la conexión de WhatsApp. '
-             + 'System 3 está revisándola y te avisará cuando puedas volver a intentar',
-        cause: 'decrypt',
-        state: daemonState,
-      }) + '\n')
-      audit('send.blocked', { ...auditBase, reason: 'drift-detected' })
-      return
-    }
     const resolved = cmd.jid
       ? {
           jid: cmd.jid,
@@ -1596,6 +1656,7 @@ function retireSocket(oldSock, guard) {
 }
 
 async function _connect() {
+  connectionGeneration++
   // Tear down any previous socket before building a new one. Without this the
   // old socket keeps its listeners and keeps emitting, inflating the reconnect
   // counter that DRIFT_DETECTED is computed from.
@@ -1654,7 +1715,23 @@ async function _connect() {
     }
   }
 
-  const baileysLogger = pino({ level: 'warn' })
+  const baileysLogger = pino({
+    level: 'info',
+    // Baileys 6.7.24 reports server inventory and upload quantity at info.
+    // Keep those three numeric events; forward warnings/errors as usual and
+    // suppress every other info message to avoid expanding daemon log data.
+    hooks: { logMethod(args, method, level) {
+      if (level === 30) {
+        const msg = String(args.at(-1) ?? '')
+        const found = msg.match(/^(\d+) pre-keys found on server$/)
+        const upload = msg.match(/^(uploading|uploaded) pre-keys$/)
+        if (found) logger.info({ serverPreKeys: Number(found[1]) }, 'Baileys pre-key server inventory')
+        else if (upload) logger.info({ operation: upload[1], count: Number(args[0]?.count) || 0 }, 'Baileys pre-key upload')
+        return
+      }
+      return method.apply(this, args)
+    } },
+  })
   // Keep the hook optional: a logger or socket API change must not prevent a
   // connection. The logger passed to this socket is the one we wrap.
   try {
@@ -1932,6 +2009,9 @@ function startPeriodicTasks() {
     if (!signalSince) { signalSince = new Date().toISOString(); saveState() }
     pruneRings()
     _recomputeDaemonState('health.pulse')
+    if (typeof maybeRepairPreKeys === 'function') {
+      maybeRepairPreKeys().catch(err => logger.warn({ errorClass: err?.name || 'Error' }, 'Pre-key repair failed'))
+    }
     const heartbeatTemp = `${HEARTBEAT_FILE}.tmp-${process.pid}`
     fs.writeFile(heartbeatTemp, JSON.stringify({
       ts: new Date().toISOString(),

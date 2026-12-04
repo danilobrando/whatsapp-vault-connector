@@ -413,7 +413,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const inboundQuiet = resp.inboundQuiet === true || (quietForH !== null && quietForH >= 18)
         let verdict, degraded = false
         if (!resp.connected) { verdict = 'DISCONNECTED'; degraded = true }
-        else if (resp.state === 'DRIFT_DETECTED') { verdict = 'DRIFT — sends are being refused'; degraded = true }
+        else if (resp.decryptReceptionDegraded || resp.preKeyRepairNeedsRelinkQuestion) { verdict = resp.preKeyRepairNeedsRelinkQuestion
+          ? 'RECEPCIÓN DEGRADADA — algunos mensajes no se pueden leer. El problema persiste: ¿quieres revincular? Puedes seguir enviando.'
+          : 'RECEPCIÓN DEGRADADA — algunos mensajes que te llegan no se pueden leer; estoy reparándolo. Puedes seguir enviando.' }
         else if (inboundQuiet && inAgeH === null) { verdict = `QUIET — no real inbound yet for ${quietAgeText}; silence alone does not block sends` }
         else if (inboundQuiet) { verdict = `QUIET — last real inbound ${(quietForH ?? inAgeH).toFixed(1)}h ago; silence alone does not block sends` }
         else if (inAgeH === null) { verdict = 'CONNECTED — no real inbound yet' }
@@ -430,6 +432,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               `Inbound age: ${Number.isFinite(quietForH) ? quietAgeText : 'unknown'}`,
               `Inbound 24h: ${resp.inboundReal24h ?? '?'} msgs from ${resp.inboundRealJids24h ?? '?'} contacts`,
               `Decrypt failures: ${resp.decryptFail1h ?? '?'}/h  (${resp.decryptFail24h ?? '?'} in 24h)`,
+              ...(resp.decryptFailureChats1h || []).map(chat => `Chat ${chat.kind} · huella ${chat.fingerprint}`),
               `Last outbound: ${resp.lastOutboundAt || 'none'}   own echo: ${resp.lastOwnEchoAt || 'none'}`,
               `Reconnects in window: ${resp.reconnectsInWindow ?? '?'}   sends: ${resp.successfulSendsInWindow ?? '?'}`,
               `File index: ${resp.indexSize} conversations   Contacts: ${resp.contactCount}`,

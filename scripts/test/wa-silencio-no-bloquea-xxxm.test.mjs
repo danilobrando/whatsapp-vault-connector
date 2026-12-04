@@ -361,8 +361,7 @@ test('ac003 entrante real recalcula en upsert e historial; pulso y guard liberan
       appendMessage() {}, logger: { info() {}, error() {} },
       _recomputeDaemonState(reason) {
         calls.push(reason)
-        const current = this.decryptFailRing.filter(row => row.ts >= Date.now() - 3600000 && !row.grace).length
-        this.daemonState = current >= 30 ? 'DRIFT_DETECTED' : 'CONNECTED'
+        this.daemonState = 'CONNECTED'
       },
     }
     const processMessages = buildProcessMessages(source, ctx)
@@ -389,7 +388,7 @@ test('ac003 entrante real recalcula en upsert e historial; pulso y guard liberan
     ctx.daemonState = 'DRIFT_DETECTED'
     ctx.decryptFailRing = Array.from({ length: 30 }, () => ({ ts: Date.now(), grace: false }))
     assert.equal(processMessages([realMessage('positive-still-active')], 'upsert:notify'), 1)
-    assert.equal(ctx.daemonState, 'DRIFT_DETECTED', '30 active decrypt failures retain positive drift')
+    assert.equal(ctx.daemonState, 'CONNECTED', '30 inbound decrypt failures retain the sendable state')
 
     const handlers = source.slice(source.indexOf("  sock.ev.on('messages.upsert'"), source.indexOf("  sock.ev.on('connection.update'"))
     assert.match(handlers, /sock\.ev\.on\('messages\.upsert',[\s\S]*?processMessages\(messages, `upsert:/)
@@ -403,26 +402,20 @@ test('ac003 entrante real recalcula en upsert e historial; pulso y guard liberan
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('ac004 rechazo decrypt cruza IPC y MCP con texto público; silencio no degrada ni ordena reparar', async () => {
+test('ac004 los fallos entrantes dejan enviar y MCP muestra recepción degradada; silencio no ordena reparar', async () => {
   const { daemon, dir } = await loadDaemonHarness()
   try {
     daemon.__testState({ state: 'DRIFT_DETECTED', failures: 30 })
-    const blocked = await daemon.__testCommand()
-    assert.equal(blocked.ok, false)
-    assert.equal(blocked.cause, 'decrypt')
-    assert.equal(blocked.error, PUBLIC_DRIFT_TEXT)
-    assert.equal(blocked.state, 'DRIFT_DETECTED')
-    for (const forbidden of ['DRIFT_DETECTED', 'D-1622', 'D-1688', 'PRIVATE_CONTACT', '10001', 'wa-fix', 'repair', 'teléfono']) {
-      assert.ok(!blocked.error.includes(forbidden), `public error exposed ${forbidden}`)
-    }
+    const allowed = await daemon.__testCommand()
+    assert.equal(allowed.ok, true, 'inbound decrypt failures must not reject sends')
 
     const mcpSource = mutateMcp(fs.readFileSync(mcpSourcePath, 'utf8'))
     const sendTool = buildMcpBlock(mcpSource,
       "  if (name === 'whatsapp_send') {", "\n  if (name === 'whatsapp_daemon_status') {")
     const send = await sendTool('whatsapp_send', { to: 'Exact Contact', message: 'hello' },
       () => ({ jid: '10001@s.whatsapp.net', kind: 'individual', displayName: 'Exact Contact' }),
-      async () => ({ ok: false, cause: 'decrypt', error: 'PRIVATE_INTERNAL_SEND_ERROR', state: 'DRIFT_DETECTED' }))
-    assert.deepEqual(send, { content: [{ type: 'text', text: PUBLIC_DRIFT_TEXT }], isError: true })
+      async () => ({ ok: true }))
+    assert.equal(send.isError, undefined, 'MCP keeps sending available during reception degradation')
     const success = await sendTool('whatsapp_send', { to: 'Exact Contact', message: 'hello' },
       () => ({ jid: '10001@s.whatsapp.net', kind: 'individual', displayName: 'Exact Contact' }),
       async () => ({ ok: true }))
@@ -445,6 +438,16 @@ test('ac004 rechazo decrypt cruza IPC y MCP con texto público; silencio no degr
     assert.match(young.content[0].text, /VERDICT: CONNECTED — no real inbound yet/)
     assert.doesNotMatch(young.content[0].text, /VERDICT: QUIET|DEAF|UNKNOWN/)
 
+    const degradedTool = buildMcpBlock(mcpSource, "  if (name === 'whatsapp_daemon_status') {", statusEnd)
+    const degraded = await degradedTool('whatsapp_daemon_status', {}, null, async () => ({
+      ok: true, connected: true, state: 'CONNECTED', decryptReceptionDegraded: true,
+      uptime: 100, quietForHours: 1, inboundQuiet: false, inboundReal24h: 2,
+      inboundRealJids24h: 2, decryptFail1h: 12, decryptFail24h: 12,
+      reconnectsInWindow: 0, successfulSendsInWindow: 0, indexSize: 0, contactCount: 0,
+    }))
+    assert.match(degraded.content[0].text, /RECEPCIÓN DEGRADADA/)
+    assert.match(degraded.content[0].text, /Puedes seguir enviando/)
+
     const template = fs.readFileSync(path.join(scripts, '..', 'templates', 'SKILL.md.template'), 'utf8')
     const skill = fs.readFileSync(path.join(scripts, '..', 'skills', 'whatsapp-connector', 'SKILL.md'), 'utf8')
     for (const recovery of [template, skill]) {
@@ -455,12 +458,12 @@ test('ac004 rechazo decrypt cruza IPC y MCP con texto público; silencio no degr
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('ac005 thresholds, reconnection state and IPC contract remain intact; session-keys FAIL still repairs', async () => {
+test('ac005 decrypt threshold remains visible without blocking; reconnection and IPC contract remain intact', async () => {
   const { daemon, dir } = await loadDaemonHarness()
   try {
     assert.equal(daemon.__testState({ state: 'STARTING', failures: 29 }).state, 'CONNECTED')
     assert.equal(daemon.__testState({ state: 'STARTING', failures: 30, graceFailures: 30 }).state, 'CONNECTED')
-    assert.equal(daemon.__testState({ state: 'STARTING', failures: 30 }).state, 'DRIFT_DETECTED')
+    assert.equal(daemon.__testState({ state: 'STARTING', failures: 30 }).state, 'CONNECTED')
     assert.equal(daemon.__testState({ state: 'STARTING', reconnects: 4 }).state, 'UNSTABLE')
 
     daemon.__testState({ connected: false, state: 'CONNECTED' })

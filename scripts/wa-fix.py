@@ -1063,17 +1063,13 @@ def run_checks() -> list[CheckResult]:
         d1h = hb_dec.get("decryptFail1hSteady", hb_dec.get("decryptFail1h", 0))
         d_raw = hb_dec.get("decryptFail1h", d1h)
         d24 = hb_dec.get("decryptFail24h", 0)
-        if d1h >= DECRYPT_FAIL_1H:
+        ask_relink = bool(hb_dec.get("preKeyRepairNeedsRelinkQuestion"))
+        if d1h >= DECRYPT_FAIL_1H or ask_relink:
             results.append(CheckResult(
-                FAIL, "session-keys",
-                f"{d1h} undecryptable messages in the last hour ({d24} in 24h). "
-                f"Local Signal state has drifted from your phone; incoming messages "
-                f"are being dropped.",
-                fix_manual=[
-                    "Re-pair to reset the Signal sessions:",
-                    f"    python3 '{Path(__file__).resolve()}' repair",
-                    "Needs your phone in hand (QR scan), about 6 minutes.",
-                ]))
+                WARN, "session-keys",
+                f"Algunos mensajes que te llegan no se pueden leer ({d1h}/h). "
+                + ("El problema persiste: ¿quieres revincular?" if ask_relink else "Estoy reparándolo; puedes seguir enviando. Si persiste tras 15 minutos, preguntaré si quieres revincular.")
+                + f" ({d24} en 24h)"))
         elif d1h >= DECRYPT_WARN_1H:
             results.append(CheckResult(
                 WARN, "session-keys",
@@ -1086,8 +1082,7 @@ def run_checks() -> list[CheckResult]:
                 f"{d1h} steady-state decrypt failures in the last hour "
                 f"({d_raw} including post-restart churn, {d24} in 24h)"))
 
-    # 10b. Daemon state machine. DRIFT_DETECTED now means positive evidence of
-    # Signal failures (steady-state undecryptable messages), not inbound silence.
+    # 10b. Daemon state machine. Inbound decrypt failures never block sending.
     # The inbound-freshness check above still reports silence independently.
     _st = _ipc_status() or {}
     _st_hb, _ = _read_heartbeat()
@@ -1098,16 +1093,8 @@ def run_checks() -> list[CheckResult]:
     if dstate is None:
         results.append(CheckResult(UNKNOWN, "daemon-state", "daemon did not report a state"))
     elif dstate == "DRIFT_DETECTED":
-        results.append(CheckResult(
-            FAIL, "daemon-state",
-            f"state: DRIFT_DETECTED (steady-state decrypt failures={ddec}/h; "
-            f"reconnects={recon}, successful sends={sends} in the 5-minute window). "
-            f"The daemon is refusing sends because decrypt failures reached the failure "
-            f"threshold. Inbound silence alone does not block sends.",
-            fix_manual=[
-                "Re-pair to reset the Signal sessions:",
-                f"    python3 '{Path(__file__).resolve()}' repair",
-            ]))
+        results.append(CheckResult(WARN, "daemon-state",
+                                   f"Recepción degradada (fallos={ddec}/h); puedes seguir enviando."))
     elif dstate == "UNSTABLE":
         # Reconnect churn with no evidence that messages are failing. Worth
         # seeing, not worth alarming on, and explicitly NOT a reason to block
@@ -1135,9 +1122,8 @@ def run_checks() -> list[CheckResult]:
         sessions = len(list(AUTH_DIR.glob("session-*.json")))
         detail = f"pre-key upload backlog {backlog}, {sessions} session files"
         if backlog > 200 or sessions > 5000:
-            results.append(CheckResult(FAIL, "key-inventory",
-                                       f"{detail} — re-pair overdue.",
-                                       fix_manual=[f"    python3 '{Path(__file__).resolve()}' repair"]))
+            results.append(CheckResult(WARN, "key-inventory",
+                                       f"{detail} — inventory local elevated; daemon checks server inventory and may replenish prekeys. Sending remains enabled."))
         elif backlog > 60 or sessions > 2000:
             results.append(CheckResult(WARN, "key-inventory", f"{detail} — watch this."))
         else:
@@ -1245,19 +1231,8 @@ def run_checks() -> list[CheckResult]:
     disc = _count_recent_disconnects(3600)
     if disc > 4:
         results.append(CheckResult(
-            FAIL, "stability",
-            f"{disc} disconnects in last hour (critical). New messages may stay "
-            f"in 'waiting for this message' on the paired phone.",
-            fix_manual=[
-                "Re-pair to reset all Signal sessions (resolves drift immediately):",
-                f"  python3 '{Path(__file__).resolve()}' repair",
-                "Until repair lands, do the manual steps documented under session-keys.",
-                "",
-                "If the disconnect rate stays high AFTER a clean re-pair, suspect:",
-                "  - Network: ISP packet loss, VPN interference, NAT timeout. Test on a different network.",
-                "  - Identity slot conflict: open daemon.mjs and verify the browser array uses 'Chrome',",
-                "    not 'Desktop' (Desktop competes with the official WhatsApp Mac app).",
-            ],
+            WARN, "stability",
+            f"{disc} disconnects in last hour: connection stability is degraded. Check network and competing linked devices. This alone does not mean you should repair or relink.",
         ))
     elif disc > 2:
         results.append(CheckResult(
