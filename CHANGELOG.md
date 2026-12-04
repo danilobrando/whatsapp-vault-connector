@@ -28,6 +28,8 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 ### Fixed
 - Send failures no longer expose Baileys exception text over IPC or MCP; callers receive fixed public copy and a bounded error class.
 - Long inbound silence remains visible in daemon health but no longer blocks sends; after 18 hours it is a `QUIET` notice even before the first inbound. `wa-fix.py` reports silence and low contact diversity as `WARN`, with `escalate: none` when either is the only signal. `DRIFT_DETECTED` requires 30 steady-state decryption failures in an hour. The daemon reevaluates on real inbound messages, history sync, each health heartbeat, and immediately before a send guard so expired evidence clears without a reconnect. Failed sends write a `send.failed` audit containing only the error class / Boom code and do not affect state. A decrypt-based rejection gives IPC a structured `cause` and the agreed public Spanish text; MCP passes that text through without its internal error prefix. Its `QUIET` status, including a connection with no inbound yet, is not degraded by silence alone. Recovery skills treat silence as a notice; positive failure evidence is required before escalating.
+- The watchdog logs silence and low contact diversity as `QUIET` notices without alerting or recommending repair; only decryption failures, excessive restarts, and forced channel tests alert.
+- `sync.mjs` uses `umask 077` and prepares `baileys_auth/` as `0700` before loading Baileys, so credentials and key files are born `0600`; it keeps the final pass as defense in depth. `install.sh`, `update.sh` and `wa-fix.py` normalize and remeasure existing secrets without following symbolic links, and a permissions failure prevents a success verdict.
 
 ## [3.0.1] — 2026-10-13
 

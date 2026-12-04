@@ -620,3 +620,161 @@ test('ac006 Mac cell record: silence visible, sends accepted before/after 18 h, 
   leaky.events[0].label = 'contact 3001234567'
   assert.ok(ac006Verdict(leaky).some(p => p.startsWith('phone-like data')))
 })
+
+function watchdogAc007Fixture({ decryptFail1h = 0, kickstarts24h = 0, testAlert = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-watchdog-ac007-'))
+  const scriptsDir = path.join(root, 'scripts')
+  const home = path.join(root, 'home')
+  const launchAgents = path.join(home, 'Library', 'LaunchAgents')
+  const fakeBin = path.join(root, 'bin')
+  const watchdogPath = path.join(scriptsDir, 'wa-watchdog.sh')
+  const alertCapture = path.join(root, 'alert.txt')
+  fs.mkdirSync(path.join(scriptsDir, 'logs'), { recursive: true })
+  fs.mkdirSync(launchAgents, { recursive: true })
+  fs.mkdirSync(fakeBin, { recursive: true })
+
+  let source = fs.readFileSync(path.join(scripts, 'wa-watchdog.sh'), 'utf8')
+  if (process.env.WA_WATCHDOG_MUTANTE === 'ac007-silence-alerts') {
+    const before = source
+    source = source.replace('&& add_notice "sin-entrantes"', '&& add_fail "sin-entrantes"')
+    assert.notEqual(source, before, 'ac007 silence mutant target changed')
+  }
+  if (process.env.WA_WATCHDOG_MUTANTE === 'ac001-no-restart-alert') {
+    source = replaceOnce(source,
+      'FAIL_KEYS="${FAIL_KEYS}reinicios-altos,"',
+      ':',
+      'ac001 restart alert')
+  }
+  fs.writeFileSync(watchdogPath, source, { mode: 0o700 })
+
+  const stub = (name, body) => fs.writeFileSync(path.join(fakeBin, name), body, { mode: 0o700 })
+  stub('launchctl', `#!/bin/sh
+if [ "$1" = list ]; then
+  printf '{\\n\\t"Label" = "%s";\\n\\t"PID" = %s;\\n};\\n' "$2" "$STUB_PID"
+fi
+exit 0
+`)
+  stub('ps', '#!/bin/sh\nprintf "node daemon.mjs\\n"\n')
+  stub('pgrep', '#!/bin/sh\nexit 1\n')
+  stub('stat', `#!/bin/bash
+if [ "$1" = -f ] && [ "$2" = %m ]; then
+  exec python3 -c 'import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$3"
+fi
+exit 1
+`)
+  stub('lsof', '#!/bin/sh\nprintf "n%s\\n" "$STUB_SCRIPT_DIR"\n')
+  stub('osascript', '#!/bin/sh\nexit 0\n')
+  stub('capture-alert', '#!/bin/sh\nprintf "%s\\n" "$1" >> "$ALERT_CAPTURE"\ncat >> "$ALERT_CAPTURE"\nprintf "\\n" >> "$ALERT_CAPTURE"\n')
+
+  const plist = (label, args, workingDirectory = '') => `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>${label}</string>
+<key>ProgramArguments</key><array>${args.map(a => `<string>${a}</string>`).join('')}</array>
+${workingDirectory ? `<key>WorkingDirectory</key><string>${workingDirectory}</string>` : ''}
+</dict></plist>
+`
+  fs.writeFileSync(path.join(launchAgents, 'com.whatsapp-connector.daemon.plist'), plist(
+    'com.whatsapp-connector.daemon', ['/bin/bash', path.join(scriptsDir, 'daemon.mjs')], scriptsDir))
+  const watchdogPlist = path.join(launchAgents, 'com.whatsapp-connector.watchdog.plist')
+  fs.writeFileSync(watchdogPlist, plist(
+    'com.whatsapp-connector.watchdog', ['/bin/bash', watchdogPath]))
+
+  const lastInboundRealAt = new Date(Date.now() - 19 * 60 * 60 * 1000).toISOString()
+  fs.writeFileSync(path.join(scriptsDir, '.daemon_heartbeat'), JSON.stringify({
+    connected: true,
+    lastInboundRealAt,
+    inboundRealJids24h: 2,
+    decryptFail1h,
+    signalWindowComplete: true,
+  }))
+  if (kickstarts24h > 0) {
+    const now = Math.floor(Date.now() / 1000)
+    fs.writeFileSync(path.join(scriptsDir, '.wa-health.jsonl'), Array.from({ length: kickstarts24h }, (_, i) => JSON.stringify({
+      epoch: now - i * 60,
+      kickstarted: true,
+      verdict: 'HEALTHY',
+    })).join('\n') + '\n')
+  }
+  const env = {
+    ...process.env,
+    PATH: `${fakeBin}:${process.env.PATH}`,
+    HOME: home,
+    ALERT_CAPTURE: alertCapture,
+    STUB_PID: '424242',
+    STUB_SCRIPT_DIR: scriptsDir,
+    WA_LSOF_BIN: path.join(fakeBin, 'lsof'),
+    WA_WATCHDOG_PLIST: watchdogPlist,
+    WA_ALERT_COMMAND: path.join(fakeBin, 'capture-alert'),
+    ALERT_EMAIL: '',
+    WA_MAIL_SENDER: '',
+    WA_DECRYPT_FAIL_1H: '30',
+    WA_KICKSTART_BUDGET: '6',
+    WA_ALERT_COOLDOWN: '21600',
+    WA_FORCE_VERDICT: '',
+  }
+  return {
+    root, scriptsDir, watchdogPath, alertCapture, env,
+    run() {
+      return spawnSync('/bin/bash', [watchdogPath, ...(testAlert ? ['--test-alert'] : [])], {
+        cwd: scriptsDir, env, encoding: 'utf8', timeout: 30000,
+      })
+    },
+    health() {
+      return JSON.parse(fs.readFileSync(path.join(scriptsDir, '.wa-health.jsonl'), 'utf8').trim().split('\n').at(-1))
+    },
+    output() {
+      const log = path.join(scriptsDir, 'logs', 'watchdog.log')
+      return `${fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : ''}\n${fs.existsSync(alertCapture) ? fs.readFileSync(alertCapture, 'utf8') : ''}`
+    },
+  }
+}
+
+test('ac001 watchdog: el silencio y pocos contactos solo avisan; descifrado y --test-alert sí alertan', () => {
+  const quiet = watchdogAc007Fixture()
+  try {
+    const run = quiet.run()
+    assert.equal(run.status, 0, run.stderr || run.stdout)
+    assert.equal(fs.existsSync(quiet.alertCapture), false, 'silence must not call the alert channel')
+    const health = quiet.health()
+    assert.equal(health.verdict, 'QUIET')
+    assert.equal(health.decryptFail1h, 0)
+    assert.equal(health.failKeys, null)
+    assert.match(health.noticeKeys, /sin-entrantes/)
+    assert.match(health.noticeKeys, /pocos-contactos/)
+    assert.match(quiet.output(), /quiet notice keys=.*sin-entrantes.*pocos-contactos/)
+    assert.doesNotMatch(`${run.stdout}\n${quiet.output()}`, /repair/i)
+  } finally { fs.rmSync(quiet.root, { recursive: true, force: true }) }
+
+  const decrypt = watchdogAc007Fixture({ decryptFail1h: 30 })
+  try {
+    const run = decrypt.run()
+    assert.equal(run.status, 0, run.stderr || run.stdout)
+    assert.ok(fs.existsSync(decrypt.alertCapture), 'decrypt evidence must call the alert channel')
+    const body = fs.readFileSync(decrypt.alertCapture, 'utf8')
+    assert.match(body, /DECRYPTION FAILURES — 30 in the last hour/)
+    assert.match(body, /descifrado-alto/)
+    assert.doesNotMatch(body, /sin-entrantes|pocos-contactos|no real incoming|silence/i)
+  } finally { fs.rmSync(decrypt.root, { recursive: true, force: true }) }
+
+  const restarts = watchdogAc007Fixture({ kickstarts24h: 7 })
+  try {
+    const run = restarts.run()
+    assert.equal(run.status, 0, run.stderr || run.stdout)
+    assert.ok(fs.existsSync(restarts.alertCapture), 'restart budget breach must alert')
+    const health = restarts.health()
+    assert.equal(health.verdict, 'THRASHING')
+    assert.match(health.failKeys, /reinicios-altos/)
+    assert.equal(health.kickstarts24h, 7)
+    assert.match(fs.readFileSync(restarts.alertCapture, 'utf8'), /7 daemon restarts in 24h/)
+  } finally { fs.rmSync(restarts.root, { recursive: true, force: true }) }
+
+  const forced = watchdogAc007Fixture({ testAlert: true })
+  try {
+    const run = forced.run()
+    assert.equal(run.status, 0, run.stderr || run.stdout)
+    const body = fs.readFileSync(forced.alertCapture, 'utf8')
+    assert.match(body, /TEST ALERT — forced-test/)
+    assert.match(body, /forced test of the configured WhatsApp alert channel/)
+    assert.equal(forced.health().failKeys, 'forced-test')
+  } finally { fs.rmSync(forced.root, { recursive: true, force: true }) }
+})

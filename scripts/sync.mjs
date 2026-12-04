@@ -20,6 +20,35 @@
  * Session is saved in baileys_auth/ — no re-scan on subsequent runs.
  */
 
+import fs from 'fs'
+import path from 'path'
+import { fileURLToPath } from 'url'
+import { randomUUID } from 'node:crypto'
+
+process.umask(0o077)
+
+const __dir = path.dirname(fileURLToPath(import.meta.url))
+const AUTH_DIR = path.join(__dir, 'baileys_auth')
+
+function preparePrivateAuthDirectory() {
+  let info
+  try {
+    info = fs.lstatSync(AUTH_DIR)
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err
+    fs.mkdirSync(AUTH_DIR, { recursive: false, mode: 0o700 })
+    info = fs.lstatSync(AUTH_DIR)
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error('baileys_auth must be a real directory')
+  }
+  fs.chmodSync(AUTH_DIR, 0o700)
+}
+
+// The initial QR pairing happens before daemon.mjs starts. Set the directory
+// mode before Baileys is imported so its first auth write is private too.
+preparePrivateAuthDirectory()
+
 const baileys = await import('@whiskeysockets/baileys')
 let resolveBaileys
 try {
@@ -46,9 +75,6 @@ try {
 }
 import qrcodeTerminal from 'qrcode-terminal'
 import pino from 'pino'
-import fs from 'fs'
-import path from 'path'
-import { fileURLToPath } from 'url'
 import { createRequire } from 'node:module'
 import { spawnSync } from 'node:child_process'
 
@@ -56,7 +82,6 @@ const { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, Disconne
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
-const __dir = path.dirname(fileURLToPath(import.meta.url))
 const INCLUDE_GROUPS = process.argv.includes('--groups')
 
 // Standard install path: <vault>/connectors/whatsapp/  (this file lives 2 dirs deep)
@@ -74,8 +99,78 @@ const OUTPUT_DIR = process.env.WA_INBOX_PATH
   || (process.env.WA_OUTPUT
         ? path.resolve(VAULT_ROOT, process.env.WA_OUTPUT)
         : path.join(VAULT_ROOT, '⚙️ Meta', 'whatsapp-inbox'))
-const AUTH_DIR   = path.join(__dir, 'baileys_auth')
 const STORE_FILE = path.join(__dir, 'baileys_store.json')
+
+function protectSensitiveFiles() {
+  const protect = (target) => {
+    if (target === STORE_FILE) {
+      const fd = openPrivateStore()
+      if (fd !== null) fs.closeSync(fd)
+      return
+    }
+    let stat
+    try { stat = fs.lstatSync(target) }
+    catch (err) {
+      if (err.code === 'ENOENT') return
+      throw err
+    }
+    if (stat.isSymbolicLink()) return
+    const isDirectory = stat.isDirectory()
+    fs.chmodSync(target, isDirectory ? 0o700 : 0o600)
+    if (isDirectory) {
+      for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
+        protect(path.join(target, entry.name))
+      }
+    }
+  }
+
+  for (const target of [
+    AUTH_DIR,
+    STORE_FILE,
+    path.join(__dir, '.message_store.json'),
+    path.join(__dir, '.daemon_state.json'),
+  ]) protect(target)
+}
+
+function openPrivateStore() {
+  let before
+  try { before = fs.lstatSync(STORE_FILE) }
+  catch (err) {
+    if (err.code === 'ENOENT') return null
+    throw err
+  }
+  if (before.isSymbolicLink() || !before.isFile()) {
+    throw new Error('baileys_store.json must be a regular file, not a link')
+  }
+  if (!fs.constants.O_NOFOLLOW) {
+    throw new Error('This platform cannot open baileys_store.json without following links')
+  }
+
+  let fd
+  try {
+    fd = fs.openSync(STORE_FILE, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    const opened = fs.fstatSync(fd)
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+      throw new Error('baileys_store.json changed while securing it')
+    }
+    fs.fchmodSync(fd, 0o600)
+    return fd
+  } catch (err) {
+    if (fd !== undefined) fs.closeSync(fd)
+    throw err
+  }
+}
+
+function protectStoreFile() {
+  const fd = openPrivateStore()
+  if (fd !== null) fs.closeSync(fd)
+}
+
+// process.exit() still runs synchronous exit listeners. This is the final
+// permission pass for connection and callback errors outside finishSync().
+process.on('exit', () => {
+  try { protectSensitiveFiles() } catch {}
+})
 
 function loadedBaileysVersion() {
   let entry
@@ -164,23 +259,56 @@ const silent = pino({ level: 'silent' })
 // ── Store: load / save ────────────────────────────────────────────────────────
 
 function loadStore() {
-  if (fs.existsSync(STORE_FILE)) {
+  const fd = openPrivateStore()
+  if (fd !== null) {
     try {
-      const raw = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'))
+      let raw
+      try { raw = JSON.parse(fs.readFileSync(fd, 'utf8')) }
+      catch (err) {
+        if (!(err instanceof SyntaxError)) throw err
+        return { contacts: {}, messages: new Map() }
+      }
       return {
         contacts: raw.contacts || {},
         messages: new Map(Object.entries(raw.messages || {})),
       }
-    } catch { /* corrupt — start fresh */ }
+    } finally {
+      fs.closeSync(fd)
+    }
   }
   return { contacts: {}, messages: new Map() }
 }
 
 function saveStore(store) {
-  fs.writeFileSync(STORE_FILE, JSON.stringify({
+  const contents = JSON.stringify({
     contacts: store.contacts,
     messages: Object.fromEntries(store.messages),
-  }), 'utf8')
+  })
+  const temp = `${STORE_FILE}.tmp-${process.pid}-${randomUUID()}`
+  let fd
+  try {
+    fd = fs.openSync(temp,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+      0o600)
+    fs.fchmodSync(fd, 0o600)
+    fs.writeFileSync(fd, contents, 'utf8')
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = undefined
+    fs.renameSync(temp, STORE_FILE)
+    protectStoreFile()
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch {}
+    }
+    try {
+      try { fs.unlinkSync(temp) } catch (err) { if (err.code !== 'ENOENT') throw err }
+    } finally {
+      // Keep an existing destination private even when temp creation, writing,
+      // fsync, close, or rename fails.
+      protectStoreFile()
+    }
+  }
 }
 
 // ── Formatting (timezone + own-sender name configurable via env) ────────────
@@ -337,6 +465,15 @@ function exportToVault(store) {
   console.log(`\nSafe to close this window.`)
 }
 
+function finishSync(store) {
+  try {
+    exportToVault(store)
+  } finally {
+    protectSensitiveFiles()
+  }
+  process.exit(0)
+}
+
 // ── Connection ────────────────────────────────────────────────────────────────
 
 // >>> wa-web-version (identical in daemon.mjs, sync.mjs and win/lib/adapter.mjs; scripts/test/wa-web-version.test.mjs runs all three)
@@ -400,6 +537,9 @@ async function resolveWaWebVersion({ env = process.env, fetchImpl = globalThis.f
 // <<< wa-web-version
 
 async function connect() {
+  // A legacy store may be 0644. Fix it through an O_NOFOLLOW descriptor before
+  // loadStore reads bytes or any later write can replace it.
+  protectStoreFile()
   fs.mkdirSync(AUTH_DIR, { recursive: true })
 
   const isFirstRun = !fs.existsSync(STORE_FILE)
@@ -461,8 +601,7 @@ async function connect() {
     idleTimer = setTimeout(() => {
       if (!historyDone) {
         historyDone = true
-        exportToVault(store)
-        process.exit(0)
+        finishSync(store)
       }
     }, 45_000)
   }
@@ -521,8 +660,7 @@ async function connect() {
         if (!historyDone) {
           historyDone = true
           if (idleTimer) clearTimeout(idleTimer)
-          exportToVault(store)
-          process.exit(0)
+          finishSync(store)
         }
       }, 120_000)
     }
@@ -531,7 +669,7 @@ async function connect() {
       const code = lastDisconnect?.error?.output?.statusCode
       if (code === DisconnectReason.loggedOut) {
         console.log('\nLogged out. Delete baileys_auth/ and run again.')
-        process.exit(1)
+        try { protectSensitiveFiles() } finally { process.exit(1) }
       }
       console.log('Connection dropped — reconnecting...')
       setTimeout(connect, 3_000)
@@ -541,5 +679,5 @@ async function connect() {
 
 connect().catch(err => {
   console.error('\nFatal error:', err.message)
-  process.exit(1)
+  try { protectSensitiveFiles() } finally { process.exit(1) }
 })

@@ -25,6 +25,8 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 ### Corregido
 - Los fallos de envío ya no exponen excepciones de Baileys por IPC ni MCP: devuelven texto público fijo y una clase de error acotada.
 - El silencio entrante sigue visible sin bloquear envíos: desde las 18 h aparece como aviso `QUIET`, incluso antes del primer entrante. `wa-fix.py` informa el silencio y la baja diversidad como `WARN`; si son la única señal, `escalate: none`. `DRIFT_DETECTED` exige 30 fallos de descifrado en estado estable dentro de una hora. El daemon reevalúa al recibir entrantes reales, procesar historial, en cada pulso de salud y justo antes de guardar un envío, para liberar evidencia vencida sin reconectar. Los envíos fallidos dejan `send.failed` con solo la clase de error / código Boom y no cambian el estado. Un rechazo por descifrado entrega una causa estructurada por IPC y el texto público acordado; MCP lo muestra sin prefijo ni error interno. El estado MCP `QUIET`, incluso sin entrantes previos, no se degrada solo por silencio. Las skills tratan el silencio como aviso: solo una causa positiva permite escalar.
+- El watchdog registra el silencio y la baja diversidad como avisos `QUIET`, sin alertar ni recomendar reparación; solo alertan los fallos de descifrado, los reinicios excesivos y las pruebas forzadas del canal.
+- `sync.mjs` aplica `umask 077` y prepara `baileys_auth/` en `0700` antes de cargar Baileys, de modo que las credenciales y llaves nacen en `0600`; conserva la revisión final como defensa. `install.sh`, `update.sh` y `wa-fix.py` normalizan y vuelven a medir los secretos existentes, sin seguir enlaces simbólicos; un fallo de permisos impide declarar la operación lista.
 
 ## [3.0.1] — 2026-10-13
 

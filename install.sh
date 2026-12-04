@@ -320,6 +320,17 @@ planned_baileys_migration() {
   [ "${BASH_REMATCH[1]}" -ge 22 ]
 }
 
+# No secret-bearing destination is copied over until this preflight passes.
+# Use this package's wa-fix.py with an explicit scope so old installations do
+# not need to already contain the secure-secrets subcommand.
+mkdir -p "$SCRIPTS_DIR"
+if ! SECRET_PERMISSIONS_REPORT="$(WA_CONNECTOR_DIR="$SCRIPTS_DIR" python3 "$PKG_DIR/scripts/wa-fix.py" secure-secrets)"; then
+  say "$SECRET_PERMISSIONS_REPORT"
+  err "Installation stopped before unloading launchd jobs or copying programs; review the secret-entry counts above."
+  exit 1
+fi
+say "$SECRET_PERMISSIONS_REPORT"
+
 INSTALLED_BAILEYS=""
 if [ -f "$SCRIPTS_DIR/baileys_auth/creds.json" ]; then
   warn "Existing WhatsApp session found. For updates, use update.sh (transactional recovery)."
@@ -343,6 +354,34 @@ fi
 # ── Stop any existing daemon ─────────────────────────────────────────────────
 
 bold "Step 3/12: Stopping any existing daemon (idempotent re-install)"
+INSTALL_JOBS_UNLOADED=0
+INSTALL_JOBS_RELOADED=0
+RESTORE_JOB_FAILURES=0
+restore_install_launchd_jobs() {
+  RESTORE_JOB_FAILURES=0
+  local plist
+  for plist in \
+    "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_DAEMON}.plist" \
+    "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_WATCHDOG}.plist"; do
+    [ -f "$plist" ] || continue
+    if ! launchctl load "$plist"; then RESTORE_JOB_FAILURES=$((RESTORE_JOB_FAILURES + 1)); fi
+  done
+  [ "$RESTORE_JOB_FAILURES" -eq 0 ] && INSTALL_JOBS_RELOADED=1
+  return 0
+}
+restore_install_launchd_jobs_on_exit() {
+  local status=$?
+  trap - EXIT
+  if [ "$INSTALL_JOBS_UNLOADED" -eq 1 ] && [ "$INSTALL_JOBS_RELOADED" -eq 0 ]; then
+    restore_install_launchd_jobs
+    if [ "$RESTORE_JOB_FAILURES" -gt 0 ]; then
+      err "Could not reload $RESTORE_JOB_FAILURES launchd job(s) after the incomplete installation."
+    fi
+  fi
+  exit "$status"
+}
+trap restore_install_launchd_jobs_on_exit EXIT
+INSTALL_JOBS_UNLOADED=1
 launchctl unload "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_DAEMON}.plist" 2>/dev/null || true
 launchctl unload "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_WATCHDOG}.plist" 2>/dev/null || true
 ok "Previous launchd jobs unloaded (if any existed)."
@@ -651,6 +690,17 @@ say " that part can take several minutes for accounts with thousands of chats.)"
 say ""
 read -p "Press Enter to continue..." _
 ( cd "$SCRIPTS_DIR" && WA_SENDER_NAME="$SENDER_NAME" WA_TZ="$TZ_VAL" WA_INBOX_SUFFIX="$INBOX_SUFFIX" WA_INBOX_PATH="${WA_INBOX_PATH:-}" node sync.mjs --groups )
+if ! SECRET_PERMISSIONS_REPORT="$(python3 "$SCRIPTS_DIR/wa-fix.py" secure-secrets)"; then
+  say "$SECRET_PERMISSIONS_REPORT"
+  restore_install_launchd_jobs
+  if [ "$RESTORE_JOB_FAILURES" -gt 0 ]; then
+    err "Installation stopped: final secret-permissions verification failed; $RESTORE_JOB_FAILURES launchd job(s) could not be reloaded. Review the unresolved-entry count above."
+  else
+    err "Installation stopped: final secret-permissions verification failed. Launchd jobs were reloaded; review the unresolved-entry count above."
+  fi
+  exit 1
+fi
+say "$SECRET_PERMISSIONS_REPORT"
 ok "Pairing complete."
 
 # ── Load launchd jobs ───────────────────────────────────────────────────────
@@ -658,6 +708,7 @@ ok "Pairing complete."
 bold "Step 12/12: Loading launchd jobs (daemon + watchdog)"
 launchctl load "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_DAEMON}.plist"
 launchctl load "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_WATCHDOG}.plist"
+INSTALL_JOBS_RELOADED=1
 sleep 8
 ok "launchd jobs loaded."
 

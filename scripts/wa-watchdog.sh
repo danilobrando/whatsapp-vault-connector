@@ -16,8 +16,8 @@
 #   1. Restart the daemon if it is dead or frozen (with a remediation budget —
 #      1,954 pointless kickstarts happened over 4 days in Jul-2026 with zero
 #      human output).
-#   2. Evaluate reception from the daemon's inbound-only signal and ESCALATE
-#      TO A HUMAN out of band. WhatsApp is never used as the alert channel:
+#   2. Record inbound silence as a health notice and alert on positive failure
+#      evidence out of band. WhatsApp is never used as the alert channel:
 #      alerting through the daemon writes to the very inbox the detector reads,
 #      so the alert would feed the blindness it is reporting.
 #   3. Append one line to .wa-health.jsonl on EVERY run. That file is the
@@ -70,14 +70,12 @@ fi
 # Unified with wa-fix.py's STALE_SECONDS. Two watchdogs disagreeing about what
 # "stale" means is worse than one.
 STALE_SECONDS="${WA_STALE_SECONDS:-300}"
-DEAF_HOURS="${WA_DEAF_HOURS:-18}"          # zero real inbound for this long => alert
+DEAF_HOURS="${WA_DEAF_HOURS:-18}"          # zero real inbound for this long => notice
 DECRYPT_FAIL_1H="${WA_DECRYPT_FAIL_1H:-30}"
 KICKSTART_BUDGET="${WA_KICKSTART_BUDGET:-6}"    # per 24h before we complain
 KICKSTART_BREAKER="${WA_KICKSTART_BREAKER:-10}" # per 24h before we stop trying
 COOLDOWN_SECONDS="${WA_ALERT_COOLDOWN:-21600}"  # 6h between identical alerts
-CRIT_HOURS="${WA_CRIT_HOURS:-36}"               # past this, cooldown is ignored
 SLEEP_GAP_SECONDS=1800                          # >30min between runs => machine slept
-BLIND_SUPPRESS_SECONDS=900                      # ignore deafness 15min after waking
 
 VAULT_ROOT="${VAULT_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 NODE_BIN="$(command -v node || echo /opt/homebrew/bin/node)"
@@ -149,10 +147,6 @@ if [ -f "$LAST_RUN" ]; then
   [ "$GAP" -gt "$SLEEP_GAP_SECONDS" ] && { SLEPT=1; log "gap ${GAP}s since last run — machine slept"; echo "$NOW" > "$SCRIPT_DIR/.wa-woke-at"; }
 fi
 echo "$NOW" > "$LAST_RUN"
-
-WOKE_AT="$(cat "$SCRIPT_DIR/.wa-woke-at" 2>/dev/null || echo 0)"
-SUPPRESS_DEAF=0
-[ $(( NOW - WOKE_AT )) -lt "$BLIND_SUPPRESS_SECONDS" ] && SUPPRESS_DEAF=1
 
 # ── Kickstart budget ─────────────────────────────────────────────────────────
 KICKSTARTS_24H=0
@@ -276,39 +270,53 @@ else:
         print(round((datetime.datetime.now(datetime.timezone.utc)-t).total_seconds()/3600,2))
     except Exception: print(-1)" 2>/dev/null || echo -1)"
 
-VERDICT="HEALTHY"; FAIL_KEYS=""
+VERDICT="HEALTHY"; FAIL_KEYS=""; NOTICE_KEYS=""
 # The key is the DEDUPLICATION fingerprint, not the message. It must never carry
 # a changing magnitude: on 2026-09-07 the decrypt-failure key embedded its own
 # counter ("descifrado-79/h", "-81/h", "-82/h"...), so every tick looked like a
 # new situation, bypassed the 6h cooldown, and sent 27 emails in one evening for
 # a single ongoing condition. Magnitudes belong in the body.
 add_fail() { FAIL_KEYS="${FAIL_KEYS}${1},"; VERDICT="DEAF"; }
+add_notice() {
+  NOTICE_KEYS="${NOTICE_KEYS}${1},"
+  [ "$VERDICT" = "HEALTHY" ] && VERDICT="QUIET"
+}
 
 if [ "${WA_FORCE_VERDICT:-}" = "DEAF" ]; then
   add_fail "forced-test"
-elif [ "$SUPPRESS_DEAF" -eq 0 ]; then
-  awk -v a="$IN_AGE_H" -v d="$DEAF_HOURS" 'BEGIN{exit !(a>=0 && a>=d)}' && add_fail "sin-entrantes"
+else
+  awk -v a="$IN_AGE_H" -v d="$DEAF_HOURS" 'BEGIN{exit !(a>=0 && a>=d)}' && add_notice "sin-entrantes"
   [ "$DECFAIL" -ge "$DECRYPT_FAIL_1H" ] && add_fail "descifrado-alto"
   if [ "$WINDOW_OK" = "True" ] && [ "$JIDS" -lt 3 ]; then
-    awk -v a="$IN_AGE_H" 'BEGIN{exit !(a>=9)}' && add_fail "pocos-contactos"
+    awk -v a="$IN_AGE_H" 'BEGIN{exit !(a>=9)}' && add_notice "pocos-contactos"
   fi
 fi
-[ "$KICKSTARTS_24H" -ge "$KICKSTART_BUDGET" ] && { FAIL_KEYS="${FAIL_KEYS}reinicios-altos,"; [ "$VERDICT" = "HEALTHY" ] && VERDICT="THRASHING"; }
-
+[ "$KICKSTARTS_24H" -ge "$KICKSTART_BUDGET" ] && {
+  FAIL_KEYS="${FAIL_KEYS}reinicios-altos,"
+  if [ "$VERDICT" = "HEALTHY" ] || [ "$VERDICT" = "QUIET" ]; then VERDICT="THRASHING"; fi
+}
 # ── Job 3: health line, every run, no exceptions ─────────────────────────────
-python3 - "$HEALTH_LOG" "$VERDICT" "$LAST_IN" "$JIDS" "$DECFAIL" "$KICKED" "$REASON" "$KICKSTARTS_24H" "$IN_AGE_H" "${FAIL_KEYS%,}" <<'PYEOF' 2>/dev/null
+python3 - "$HEALTH_LOG" "$VERDICT" "$LAST_IN" "$JIDS" "$DECFAIL" "$KICKED" "$REASON" "$KICKSTARTS_24H" "$IN_AGE_H" "${FAIL_KEYS%,}" "${NOTICE_KEYS%,}" <<'PYEOF' 2>/dev/null
 import json, sys, time, datetime
-p,v,last,jids,dec,kicked,reason,ks,age,keys = sys.argv[1:11]
+p,v,last,jids,dec,kicked,reason,ks,age,keys,notices = sys.argv[1:12]
 rec = {"ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
        "epoch": int(time.time()), "verdict": v, "lastInboundRealAt": last or None,
        "inboundAgeHours": float(age), "inboundRealJids24h": int(jids),
        "decryptFail1h": int(dec), "kickstarted": kicked == "1",
-       "kickstarts24h": int(ks), "reason": reason, "failKeys": keys or None}
+       "kickstarts24h": int(ks), "reason": reason,
+       "failKeys": keys or None, "noticeKeys": notices or None}
 with open(p, "a") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 PYEOF
 
 # ── Escalation ───────────────────────────────────────────────────────────────
-[ "$VERDICT" = "HEALTHY" ] && { log "healthy (inbound ${IN_AGE_H}h ago, ${JIDS} contacts, ${DECFAIL} decrypt fails)"; exit 0; }
+if [ -z "$FAIL_KEYS" ]; then
+  if [ -n "$NOTICE_KEYS" ]; then
+    log "quiet notice keys=${NOTICE_KEYS%,} (inbound ${IN_AGE_H}h ago, ${JIDS} contacts)"
+  else
+    log "healthy (inbound ${IN_AGE_H}h ago, ${JIDS} contacts, ${DECFAIL} decrypt fails)"
+  fi
+  exit 0
+fi
 
 # Mute, with a hard ceiling. An indefinite mute is how a monitoring channel
 # dies quietly, so this one always expires — 7 days maximum, and every alert
@@ -331,26 +339,28 @@ SINCE=$(( NOW - PREV_EPOCH ))
 SEND=0
 [ "$SINCE" -ge "$COOLDOWN_SECONDS" ] && SEND=1                       # cooldown elapsed
 [ "${FAIL_KEYS%,}" != "$PREV_KEYS" ] && SEND=1                        # situation changed
-awk -v a="$IN_AGE_H" -v c="$CRIT_HOURS" 'BEGIN{exit !(a>=c)}' && SEND=1  # critical: ignore cooldown
 [ "$SEND" -eq 0 ] && { log "verdict=$VERDICT suppressed by cooldown (${SINCE}s of ${COOLDOWN_SECONDS}s)"; exit 0; }
 
-if [ "$VERDICT" = "DEAF" ]; then
-  HEADLINE="DEAF — no real incoming messages for ${IN_AGE_H}h"
+if [ "${WA_FORCE_VERDICT:-}" = "DEAF" ]; then
+  HEADLINE="TEST ALERT — forced-test"
+elif [[ "$FAIL_KEYS" == *descifrado-alto* ]]; then
+  HEADLINE="DECRYPTION FAILURES — ${DECFAIL} in the last hour"
 else
   HEADLINE="UNSTABLE — ${KICKSTARTS_24H} daemon restarts in 24h"
 fi
 SUBJECT="WhatsApp connector: ${HEADLINE}"
-BODY="$(cat <<EOF
+if [ "${WA_FORCE_VERDICT:-}" = "DEAF" ]; then
+  BODY="${HEADLINE}
+
+This is a forced test of the configured WhatsApp alert channel.
+"
+else
+  BODY="$(cat <<EOF
 ${HEADLINE}
 
-The connector is alive and is probably still SENDING fine. That says nothing
-about reception: during the Aug-2026 outage outbound worked every day for 28
-days while not one incoming message arrived.
+Positive evidence met the watchdog escalation threshold.
 
 Evidence
-  last real inbound      ${LAST_IN:-never} (${IN_AGE_H}h ago)
-  reference: 16.9h       longest quiet gap measured on the vault this was tuned on
-  distinct contacts      ${JIDS} in 24h
   decrypt failures       ${DECFAIL} in the last hour
   daemon restarts        ${KICKSTARTS_24H} in 24h
   connected              ${CONNECTED}
@@ -365,10 +375,11 @@ the diagnosis first:
 
     python3 '$SCRIPT_DIR/wa-fix.py' doctor
 
-To silence for up to 7 days (never indefinitely):
+To mute alerts for up to 7 days (never indefinitely):
     echo '{"until": '\$(( \$(date +%s) + 86400 ))', "reason": "travelling"}' > '$MUTE_FILE'
 EOF
 )"
+fi
 
 # Try channels in order of durability. A desktop notification nobody is
 # present to see is not an alert, so it is the last resort, never the only one.

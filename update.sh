@@ -1211,6 +1211,10 @@ atomic_copy "$TXN_DIR/connector-source" "$SCRIPTS_DIR/.connector-source"
 atomic_copy "$TXN_DIR/mcp-enabled" "$SCRIPTS_DIR/.mcp-enabled"
 ensure_gitignore_entries
 chmod +x "$SCRIPTS_DIR/run-daemon.sh" "$SCRIPTS_DIR/wa-watchdog.sh" "$SCRIPTS_DIR/wa-fix.py"
+if ! python3 "$SCRIPTS_DIR/wa-fix.py" secure-secrets; then
+  echo "update: secret permissions could not be verified; rolling back" >&2
+  exit 1
+fi
 
 mkdir -p "$HOME/Library/LaunchAgents"
 substitute "$SCRIPTS_DIR/templates/whatsapp-daemon.plist.template" "$TXN_DIR/daemon.plist"
@@ -1279,6 +1283,11 @@ for name, moved, changed in zip(('node_modules', 'mcp/node_modules'), sys.argv[3
 out.write_text(json.dumps(manifest, indent=2) + '\n')
 PYEOF
 wait_for_daemon || { echo "update: daemon health failed; rolling back" >&2; exit 1; }
+
+if ! python3 "$SCRIPTS_DIR/wa-fix.py" secure-secrets; then
+  echo "update: secret permissions could not be verified; rolling back" >&2
+  exit 1
+fi
 
 mv "$PREV_PENDING" "$SCRIPTS_DIR/.update-prev/$PREV_ID"
 PREV_PENDING=""

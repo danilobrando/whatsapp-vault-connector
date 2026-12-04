@@ -37,6 +37,7 @@ import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -169,7 +170,17 @@ def _sensitive_paths() -> list[Path]:
     out += sorted(SCRIPT_DIR.glob("baileys_auth_pre_repair_*"))
     out += sorted(SCRIPT_DIR.glob("baileys_auth_backup_*"))
     out += sorted(SCRIPT_DIR.glob("baileys_auth_sessions_backup_*"))
-    return [p for p in out if p.exists()]
+    # Keep a lexical boundary. lstat below handles symlinks without resolving
+    # them; resolving here would let an entry point the scan outside this install.
+    safe = []
+    for p in out:
+        try:
+            p.relative_to(SCRIPT_DIR)
+        except ValueError:
+            continue
+        if p not in safe:
+            safe.append(p)
+    return safe
 LOCK_FILE = SCRIPT_DIR / ".daemon.lock"
 # The daemon socket moved out of /tmp (mode 1777 — any process on the machine
 # could reach a socket that accepts `send` unauthenticated) into a 0700 run
@@ -571,26 +582,182 @@ def _fix_remove_stale_lock() -> tuple[bool, str]:
         return False, f"Cannot inspect lock file: {e}"
 
 
+def _chmod_secret_path(name: str, mode: int, parent_fd: int) -> None:
+    # Open the entry without following its final component, verify that it is
+    # still the same object recorded by lstat, and chmod through that handle.
+    # chmod(dir_fd=..., follow_symlinks=False) is not implemented by every
+    # supported Python/OS pair (notably Linux Python), while fchmod is.
+    before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if stat.S_ISLNK(before.st_mode):
+        raise OSError("secret entry became a symbolic link")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if stat.S_ISDIR(before.st_mode):
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise OSError("secret entry changed while setting permissions")
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
 def _fix_chmod_auth_dir() -> tuple[bool, str]:
-    if not AUTH_DIR.is_dir():
-        return False, f"{AUTH_DIR} does not exist; cannot fix permissions."
     os.umask(0o077)
     fixed = 0
-    _targets = []
-    for root in _sensitive_paths():
-        _targets.append(root)
-        if root.is_dir():
-            _targets.extend(root.rglob("*"))
-    for p in _targets:
-        try:
-            mode = p.stat().st_mode & 0o777
-            target = 0o700 if p.is_dir() else 0o600
-            if mode != target:
-                os.chmod(p, target)
+    chmod_failures = 0
+    entries, walk_failures = _walk_sensitive_entries()
+    root_fd = None
+    try:
+        if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+            chmod_failures += 1
+        else:
+            try:
+                root_fd = os.open(SCRIPT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:
+                chmod_failures += 1
+        for _, info, relative_parts in entries:
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            target = 0o700 if stat.S_ISDIR(info.st_mode) else 0o600
+            if stat.S_IMODE(info.st_mode) == target:
+                continue
+            if root_fd is None or not relative_parts:
+                chmod_failures += 1
+                continue
+            parent_fd = None
+            try:
+                parent_fd = os.dup(root_fd)
+                for component in relative_parts[:-1]:
+                    child_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                    os.close(parent_fd)
+                    parent_fd = child_fd
+                name = relative_parts[-1]
+                _chmod_secret_path(name, target, parent_fd)
                 fixed += 1
-        except OSError:
-            pass
-    return True, f"Reviewed {len(_sensitive_paths())} secret path(s); fixed {fixed} entr{'y' if fixed == 1 else 'ies'}."
+            except OSError:
+                chmod_failures += 1
+            finally:
+                if parent_fd is not None:
+                    try: os.close(parent_fd)
+                    except OSError: pass
+    finally:
+        if root_fd is not None:
+            try: os.close(root_fd)
+            except OSError: pass
+
+    checked, remaining = _secret_permissions_state()
+    success = walk_failures == 0 and chmod_failures == 0 and remaining == 0
+    detail = (f"Reviewed {checked} secret entr{'y' if checked == 1 else 'ies'}; "
+              f"corrected {fixed}; {remaining} unresolved; "
+              f"{chmod_failures} chmod failure(s).")
+    return success, detail
+
+
+def _walk_sensitive_entries() -> tuple[list[tuple[Path, os.stat_result, tuple[str, ...]]], int]:
+    """Walk secret paths with short-lived directory descriptors and no-follow operations."""
+    entries: list[tuple[Path, os.stat_result, tuple[str, ...]]] = []
+    failures = 0
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        return entries, 1
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        root_fd = os.open(SCRIPT_DIR, flags)
+    except OSError:
+        return entries, 1
+    pending: list[tuple[Path, tuple[str, ...]]] = []
+    for p in _sensitive_paths():
+        try:
+            relative = p.relative_to(SCRIPT_DIR)
+        except ValueError:
+            failures += 1
+            continue
+        # All configured roots are direct children. Reject any future scope
+        # expansion that would require resolving an unchecked path component.
+        if len(relative.parts) != 1 or relative.parts[0] in (".", ".."):
+            failures += 1
+            continue
+        pending.append((p, relative.parts))
+
+    try:
+        while pending:
+            p, relative_parts = pending.pop()
+            parent_fd = None
+            try:
+                parent_fd = os.dup(root_fd)
+                for component in relative_parts[:-1]:
+                    child_parent_fd = os.open(component, flags, dir_fd=parent_fd)
+                    os.close(parent_fd)
+                    parent_fd = child_parent_fd
+                name = relative_parts[-1]
+                info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                failures += 1
+                continue
+            try:
+                entries.append((p, info, relative_parts))
+                if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                    continue
+                child_fd = os.open(name, flags, dir_fd=parent_fd)
+                try:
+                    opened = os.fstat(child_fd)
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        failures += 1
+                        continue
+                    # scandir does not own an fd supplied by the caller. Keep
+                    # the open window to one directory and close it explicitly.
+                    try:
+                        with os.scandir(child_fd) as children:
+                            names = [child.name for child in children]
+                    except OSError:
+                        failures += 1
+                        continue
+                finally:
+                    os.close(child_fd)
+                for child_name in names:
+                    pending.append((p / child_name, relative_parts + (child_name,)))
+            except OSError:
+                failures += 1
+            finally:
+                if parent_fd is not None:
+                    try: os.close(parent_fd)
+                    except OSError: pass
+    finally:
+        try: os.close(root_fd)
+        except OSError: pass
+    return entries, failures
+
+
+def _secret_permissions_state() -> tuple[int, int]:
+    """Return (checked entries, failing entries), with no names in diagnostics."""
+    entries, walk_failures = _walk_sensitive_entries()
+    failures = walk_failures
+    for _, info, _ in entries:
+        if stat.S_ISLNK(info.st_mode):
+            failures += 1
+        elif stat.S_ISDIR(info.st_mode):
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                failures += 1
+        elif stat.S_IMODE(info.st_mode) != 0o600:
+            # `.run` can contain the daemon's Unix socket; it is still a
+            # non-directory secret entry and must be private to this user.
+            failures += 1
+    return len(entries), failures
+
+
+def _secret_permissions_check() -> CheckResult:
+    checked, bad = _secret_permissions_state()
+    if bad == 0:
+        return CheckResult("PASS", "secret-perms", f"all 0o700/0o600 ({checked} entries)")
+    return CheckResult(
+        "FAIL", "secret-perms",
+        f"{bad} secret entr{'y' if bad == 1 else 'ies'} not private or inaccessible "
+        "(expected directories 0o700 and files 0o600; links are not followed).",
+        fix_auto=_fix_chmod_auth_dir,
+    )
 
 
 def _fix_create_logs_dir() -> tuple[bool, str]:
@@ -852,36 +1019,10 @@ def run_checks() -> list[CheckResult]:
         else:
             results.append(CheckResult(WARN, "ipc", "socket missing (expected when daemon is down)"))
 
-    # 8. Auth dir permissions
-    if AUTH_DIR.is_dir():
-        bad_modes = 0
-        _scan = []
-        for root in _sensitive_paths():
-            _scan.append(root)
-            if root.is_dir():
-                _scan.extend(root.rglob("*"))
-        for p in _scan:
-            try:
-                mode = p.stat().st_mode & 0o777
-                target = 0o700 if p.is_dir() else 0o600
-                if mode != target:
-                    bad_modes += 1
-            except OSError:
-                continue
-        if bad_modes == 0:
-            results.append(CheckResult(PASS, "secret-perms", "all 0o700/0o600"))
-        else:
-            # FAIL, not WARN. Loose modes on Signal identity material is not a
-            # cosmetic nit: anything running as another user on this machine can
-            # read the keys that authenticate this device as the user's WhatsApp.
-            # As a WARN it could never trip any alert, because doctor exited 0
-            # on warnings.
-            results.append(CheckResult(
-                FAIL, "secret-perms",
-                f"{bad_modes} file(s) under the connector's secret paths are looser "
-                f"than 0o700/0o600. Signal identity keys readable by other local users.",
-                fix_auto=_fix_chmod_auth_dir,
-            ))
+    # 8. Authentication, backups and message-state permissions. This is
+    # present even on a fresh install with no keys yet, so doctor can verify
+    # private creation without requiring a prior `fix` pass.
+    results.append(_secret_permissions_check())
 
     # 9. Logs dir
     if not (SCRIPT_DIR / "logs").is_dir():
@@ -1002,7 +1143,7 @@ def run_checks() -> list[CheckResult]:
         else:
             results.append(CheckResult(PASS, "key-inventory", detail))
     except (OSError, ValueError, KeyError):
-        results.append(CheckResult(UNKNOWN, "key-inventory", "could not read creds.json"))
+        results.append(CheckResult(UNKNOWN, "key-inventory", "could not inspect credential inventory"))
 
     # 10d. Is there anywhere for an alert to GO?
     #
@@ -1275,7 +1416,7 @@ def cmd_fix(args) -> int:
     if not quiet:
         _print_results(results)
 
-    issues = [r for r in results if r.status in ("WARN", "FAIL")]
+    issues = [r for r in results if r.status in ("WARN", "FAIL", "UNKNOWN")]
     if not issues:
         out("\nNothing to fix. WhatsApp connector is healthy.")
         _log_event("fix", "success", issues_found=0, quiet=quiet)
@@ -1315,36 +1456,64 @@ def cmd_fix(args) -> int:
     results2 = run_checks()
     if not quiet:
         _print_results(results2)
-    failed2 = sum(1 for r in results2 if r.status == "FAIL")
+    final_verdict, final_escalate, final_code = _verdict(results2)
+    pending2 = sum(1 for r in results2 if r.status in ("FAIL", "UNKNOWN"))
 
     out("")
-    if failed2 == 0:
-        out(f"WhatsApp connector healthy. Auto-fixed {len(auto_fixed_names)} issue(s).")
+    if final_code == EXIT_OK:
+        if final_verdict == "HEALTHY":
+            out(f"WhatsApp connector healthy. Auto-fixed {len(auto_fixed_names)} issue(s).")
+        else:
+            warning_count = sum(1 for r in results2 if r.status == "WARN")
+            out(f"WhatsApp connector has {warning_count} warning(s). Auto-fixed {len(auto_fixed_names)} issue(s).")
         if quiet and auto_fixed_names:
             print(
                 f"whatsapp fix: auto-repaired {len(auto_fixed_names)} ({', '.join(auto_fixed_names)})",
                 file=sys.stderr,
             )
         _log_event("fix", "success",
+                   verdict=final_verdict, escalate=final_escalate,
                    auto_fixed=len(auto_fixed_names), manual=len(manual_names), quiet=quiet)
         return 0
     else:
-        out(f"{failed2} issue(s) still need attention. Follow the manual steps printed above.")
+        out(f"{pending2} issue(s) still need attention. Follow the manual steps printed above.")
         if quiet:
             print(
-                f"whatsapp fix: {failed2} issue(s) need attention ({', '.join(manual_names)}). "
+                f"whatsapp fix: {pending2} issue(s) need attention ({', '.join(manual_names)}). "
                 f"Run: python3 {Path(__file__).resolve()} fix",
                 file=sys.stderr,
             )
-        _log_event("fix", "partial",
-                   auto_fixed=len(auto_fixed_names), manual=len(manual_names), remaining=failed2,
+        _log_event("fix", "partial", verdict=final_verdict, escalate=final_escalate,
+                   auto_fixed=len(auto_fixed_names), manual=len(manual_names), remaining=pending2,
                    quiet=quiet)
-        return 1
+        return final_code
 
 
 def cmd_version(args) -> int:
     print(f"wa-fix v{__version__}")
     return 0
+
+
+def cmd_secure_secrets(args) -> int:
+    connector_dir = os.environ.get("WA_CONNECTOR_DIR")
+    if not connector_dir:
+        success, detail = _fix_chmod_auth_dir()
+        print(f"Secret permissions: {'PASS' if success else 'FAIL'} ({detail})")
+        return 0 if success else 1
+
+    # install.sh runs this package copy before replacing an existing install.
+    # Scope only this command to that install; other doctor/fix paths continue
+    # to use the directory containing the running script.
+    global SCRIPT_DIR, AUTH_DIR
+    previous_script_dir, previous_auth_dir = SCRIPT_DIR, AUTH_DIR
+    SCRIPT_DIR = Path(connector_dir)
+    AUTH_DIR = SCRIPT_DIR / "baileys_auth"
+    try:
+        success, detail = _fix_chmod_auth_dir()
+        print(f"Secret permissions: {'PASS' if success else 'FAIL'} ({detail})")
+        return 0 if success else 1
+    finally:
+        SCRIPT_DIR, AUTH_DIR = previous_script_dir, previous_auth_dir
 
 
 # ---------------------------------------------------------------------------
@@ -1619,6 +1788,13 @@ def cmd_repair(args) -> int:
         sync_proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         sync_proc.kill()
+        sync_proc.wait(timeout=10)
+
+    protected, protection_detail = _fix_chmod_auth_dir()
+    if protected:
+        print(f"      Credential permissions: {protection_detail}")
+    else:
+        print(f"      WARNING: could not secure credential permissions: {protection_detail}")
 
     print("[7/7] Starting daemon + verifying...")
     try:
@@ -1681,6 +1857,8 @@ def main() -> int:
     p_fix.add_argument("--quiet", action="store_true",
                        help="Suppress normal output; one-line stderr summary only.")
     p_fix.set_defaults(func=cmd_fix)
+    p_secure = sub.add_parser("secure-secrets", help="Normalize and verify connector secret permissions")
+    p_secure.set_defaults(func=cmd_secure_secrets)
     p_rep = sub.add_parser("repair", help="Full re-pair flow (QR scan + Signal session reset)")
     p_rep.add_argument("--yes", "-y", action="store_true",
                        help="Skip the confirmation prompt.")
