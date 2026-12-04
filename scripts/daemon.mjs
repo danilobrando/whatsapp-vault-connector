@@ -1339,7 +1339,14 @@ function protectOfflineBuffer(sock, { env = process.env, log = () => {}, timers 
 // Baileys 6.7.24 emits receipts for decrypted messages without an original
 // stanza ACK, and sends retry receipts for CIPHERTEXT without a final ACK.
 // Its retry info log is emitted only after sendNode(receipt) resolves.
-function protectUndecryptableAck(baseLogger, { env = process.env, current = () => true, report = () => {}, reportLid = () => {}, reportGeneral = () => {} } = {}) {
+let generalAckPendingEvicted = 0
+// Extend the snapshot already used by the heartbeat and IPC status, keeping
+// this instrumentation inside the ACK region. The total survives reconnects.
+if (typeof inboundHealth === 'function') {
+  const originalInboundHealth = inboundHealth
+  inboundHealth = (...args) => ({ ...originalInboundHealth(...args), generalAckPendingEvicted })
+}
+function protectUndecryptableAck(baseLogger, { env = process.env, current = () => true, report = () => {}, reportLid = () => {}, reportGeneral = () => {}, maxPendingOriginals } = {}) {
   let socket = null
   let active = true
   const previous = new Map()
@@ -1349,11 +1356,27 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
   const originals = new Map()
   const acknowledged = new Map()
   const maxRemembered = 10000
+  // Injectable only for small offline overflow tests; production stays at 10000.
+  const pendingLimit = Number.isSafeInteger(maxPendingOriginals) && maxPendingOriginals > 0
+    ? Math.min(maxPendingOriginals, maxRemembered) : maxRemembered
   const observing = () => lidEnabled || generalEnabled
   const remember = (map, id, value) => {
     map.delete(id)
     map.set(id, value)
-    if (map.size > maxRemembered) map.delete(map.keys().next().value)
+    if (map.size > (map === originals ? pendingLimit : maxRemembered)) {
+      const oldest = map.keys().next().value
+      if (map === originals) {
+        const pending = map.get(oldest).entries.filter(entry =>
+          acknowledged.get(JSON.stringify([oldest, entry.chat]))?.pending !== false).length
+        if (pending) {
+          generalAckPendingEvicted += pending
+          try {
+            if (typeof logger !== 'undefined') logger.warn({ generalAckPendingEvicted }, 'General message ACK pending originals evicted')
+          } catch { /* telemetry must not interrupt message processing */ }
+        }
+      }
+      map.delete(oldest)
+    }
   }
   const jidMatches = (name, jid, suffix) => {
     try {
@@ -1403,9 +1426,14 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
       }
       return
     }
-    if (record.entries.length < 4) record.entries.push({ chat, attrs: { ...attrs } })
+    if (record.entries.length < 4) record.entries.push({
+      chat, attrs: { ...attrs },
+      // sendMessageAck needs this marker for the original unavailable ACK attrs;
+      // do not retain encrypted payloads or any other message content.
+      ...(children.some(child => child?.tag === 'unavailable') ? { content: [{ tag: 'unavailable', attrs: {} }] } : {}),
+    })
   }
-  const ack = (attrs, errorCode, reportResult, originalChat) => {
+  const ack = (attrs, errorCode, reportResult, originalChat, content) => {
     if (!active || !current() || !socket || !attrs?.id || !attrs?.from || attrs.from === 'status@broadcast') return
     const target = socket
     let dedupKey
@@ -1421,12 +1449,20 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
     }
     // sendReceipt logs immediately before sendNode. This microtask queues our
     // ACK only after Baileys has submitted the receipt frame to its transport.
+    // It cannot observe a receipt timeout while the connection remains open:
+    // in that case an ACK can still precede a failed receipt and no upsert.
     Promise.resolve().then(() => {
       if (!active || !current() || socket !== target) {
         releasePending()
         return false
       }
-      return Promise.resolve(target.sendMessageAck({ tag: 'message', attrs }, errorCode)).then(() => true)
+      let isOpen
+      try { isOpen = target.ws?.isOpen } catch { /* unreadable state: retain compatibility */ }
+      if (isOpen !== undefined && isOpen !== true) {
+        releasePending()
+        return false
+      }
+      return Promise.resolve(target.sendMessageAck({ tag: 'message', attrs, ...(content ? { content } : {}) }, errorCode)).then(() => true)
     }).then(sent => {
       if (sent) {
         if (dedupKey && acknowledged.get(dedupKey)?.target === target) {
@@ -1476,7 +1512,7 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
               const isLidSender = type === 'sender' && receipt.recipient == null && typeof receipt.to === 'string' && receipt.to.endsWith('@lid')
               if ((isLidSender && lidEnabled) || (!isLidSender && generalEnabled)) {
                 const original = takeOriginalForReceipt(receipt)
-                if (original) ack(original.attrs, undefined, isLidSender ? reportLid : reportGeneral, original.chat)
+                if (original) ack(original.attrs, undefined, isLidSender ? reportLid : reportGeneral, original.chat, original.content)
               }
             }
           }
