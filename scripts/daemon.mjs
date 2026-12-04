@@ -364,8 +364,16 @@ function countSince(ring, ms) {
 // Health snapshot shared by the heartbeat file and the IPC status response, so
 // both surfaces can never disagree about what "healthy" means.
 function inboundHealth() {
+  // Silence is measured from the most recent real inbound, or from the first
+  // observed signal / daemon start when no real inbound has arrived yet.
+  const quietOrigin = lastInboundRealAt || signalSince || startedAt
+  const quietForHours = quietOrigin
+    ? Math.max(0, (Date.now() - new Date(quietOrigin).getTime()) / 3600000)
+    : null
   return {
     lastInboundRealAt,
+    quietForHours,
+    inboundQuiet: quietForHours !== null && quietForHours >= 18,
     lastOwnEchoAt,
     lastOutboundAt,
     inboundReal1h: countSince(inboundRing, 60 * 60 * 1000),
@@ -400,7 +408,7 @@ function stripInboxSuffix(file) {
 //   STARTING       — process boot, before first connection.update
 //   CONNECTED      — handshake OK, sends allowed
 //   RECONNECTING   — socket closed, waiting on backoff
-//   DRIFT_DETECTED — >N reconnects in window with no successful sends; sends rejected
+//   DRIFT_DETECTED — enough steady-state decryption failures to prove messages fail; sends rejected
 const DAEMON_STATE = {
   STARTING: 'STARTING',
   CONNECTED: 'CONNECTED',
@@ -410,10 +418,8 @@ const DAEMON_STATE = {
 }
 let daemonState = DAEMON_STATE.STARTING
 
-// Drift detection: rolling timestamps of recent reconnects and successful sends.
-// If reconnects >= DRIFT_RECONNECT_THRESHOLD within DRIFT_WINDOW_MS AND no send
-// has succeeded in the same window, the daemon is almost certainly drift-stuck —
-// it can connect but encrypted payloads aren't decoding on the peer side.
+// Rolling timestamps of recent reconnects and successful sends are used to
+// surface instability; neither alone proves Signal session drift.
 const DRIFT_WINDOW_MS = 5 * 60 * 1000  // 5 minutes
 const DRIFT_RECONNECT_THRESHOLD = 4
 
@@ -426,12 +432,10 @@ const DRIFT_RECONNECT_THRESHOLD = 4
 // daemon into DRIFT_DETECTED and made it refuse outbound, while reception was
 // demonstrably fine (447 inbound from 29 contacts that day).
 //
-// Drift now requires POSITIVE evidence that messages are not getting through:
-// undecryptable messages piling up, or a long silence while connected. Reconnect
-// churn on its own is instability, which is worth surfacing but must not block
-// sends.
+// Drift requires POSITIVE evidence that messages are not getting through:
+// undecryptable messages piling up. A long inbound silence stays visible in
+// health checks, but alone it does not prove a failure and must not block sends.
 const DRIFT_DECRYPT_1H = 30              // matches wa-fix.py's FAIL threshold
-const DRIFT_SILENCE_MS = 18 * 60 * 60 * 1000  // matches the inbound-freshness alarm
 const recentReconnects = []  // array of unix ms timestamps
 const recentSuccessfulSends = []  // array of unix ms timestamps
 
@@ -446,21 +450,10 @@ function _recomputeDaemonState(reason) {
   _trimWindow(recentReconnects, now)
   _trimWindow(recentSuccessfulSends, now)
 
-  // Positive evidence that the Signal session is broken, in order of how fast
-  // it becomes conclusive.
+  // Positive evidence that the Signal session is broken.
   // Steady-state only: post-restart renegotiation churn must not read as drift.
   const decrypt1h = countDecryptSteady(60 * 60 * 1000)
-  const inboundAge = lastInboundRealAt
-    ? now - new Date(lastInboundRealAt).getTime()
-    : null
-  // Only trust the silence signal once a full window has actually been observed;
-  // a freshly started daemon has no inbound history and must not read as broken.
-  const windowObserved = Boolean(signalSince && (now - new Date(signalSince).getTime()) >= RING_WINDOW_MS)
-  const driftEvidence =
-    decrypt1h >= DRIFT_DECRYPT_1H ? `decryptFail1h=${decrypt1h}`
-    : (windowObserved && inboundAge !== null && inboundAge >= DRIFT_SILENCE_MS)
-      ? `no real inbound for ${Math.round(inboundAge / 3600000)}h`
-      : null
+  const driftEvidence = decrypt1h >= DRIFT_DECRYPT_1H ? `decryptFail1h=${decrypt1h}` : null
 
   let next = daemonState
   if (!connected) {
@@ -721,9 +714,8 @@ function loadState() {
     try {
       const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))
       processedIds = new Map(Object.entries(raw.processedIds || {}).map(([jid, ids]) => [jid, Array.isArray(ids) ? ids.slice(-2000) : []]))
-      // Restore the inbound signal across restarts. Without this the silence
-      // clock resets every time the watchdog kickstarts the daemon, and a
-      // detector with an 18h threshold could never reach 18h.
+      // Restore the inbound signal across restarts so the 24-hour observation
+      // window and inbound-freshness health check survive watchdog restarts.
       signalSince = raw.signalSince || null
       lastInboundRealAt = raw.lastInboundRealAt || null
       lastOwnEchoAt = raw.lastOwnEchoAt || null
@@ -1051,17 +1043,15 @@ async function handleIPCCommand(raw, conn) {
       conn.write(JSON.stringify({ ok: false, error: 'WhatsApp not connected' }) + '\n')
       return
     }
-    // Block sends when drift is detected: the underlying Signal sessions are
-    // out of sync with the peer, and any message we transmit will silently
-    // end up as "waiting for this message" on the recipient. Refuse loudly
-    // instead so the caller can either back off or trigger a re-pair.
+    // Decrypt evidence can expire even when no messages arrive. Re-evaluate
+    // before applying the send guard so stale drift does not keep blocking.
+    _recomputeDaemonState('send.guard')
     if (daemonState === DAEMON_STATE.DRIFT_DETECTED) {
       conn.write(JSON.stringify({
         ok: false,
-        error: 'Daemon in DRIFT_DETECTED state: there is positive evidence messages are not '
-             + 'getting through (undecryptable messages piling up, or a long inbound silence), '
-             + 'so a send would land in "waiting for this message" on the recipient. ' +
-               'Run `python3 wa-fix.py repair` to re-pair and reset Signal sessions.',
+        error: 'No pude enviar porque detecté fallos en la conexión de WhatsApp. '
+             + 'System 3 está revisándola y te avisará cuando puedas volver a intentar',
+        cause: 'decrypt',
         state: daemonState,
       }) + '\n')
       audit('send.blocked', { ...auditBase, reason: 'drift-detected' })
@@ -1081,10 +1071,8 @@ async function handleIPCCommand(raw, conn) {
     }
     try {
       const sentMsg = await sock.sendMessage(resolved.jid, { text: cmd.text })
-      // Record the successful send so the daemon can leave DRIFT_DETECTED when
-      // conditions recover. NOTE: a successful send does NOT prove reception
-      // works. Outbound succeeded every single day of the 28-day Aug-2026
-      // deafness; only `lastInboundRealAt` speaks to reception.
+      // Re-evaluate state after a send. A successful outbound send does NOT
+      // prove reception works; only a real inbound speaks to reception.
       recentSuccessfulSends.push(Date.now())
       _recomputeDaemonState('send.success')
       // Persist immediately AND save to disk so the next daemon restart can
@@ -1113,7 +1101,19 @@ async function handleIPCCommand(raw, conn) {
       }
       conn.write(JSON.stringify({ ok: true, jid: resolved.jid, displayName: resolved.displayName, kind: resolved.kind, msgId: sentMsg?.key?.id }) + '\n')
     } catch (err) {
-      conn.write(JSON.stringify({ ok: false, error: err.message }) + '\n')
+      const rawName = typeof err?.name === 'string' ? err.name : 'Error'
+      const errorClass = /^[A-Za-z0-9_.-]{1,64}$/.test(rawName) ? rawName : 'Error'
+      const boomCode = err?.output?.statusCode
+      audit('send.failed', {
+        errorClass,
+        ...(Number.isInteger(boomCode) ? { boomCode } : {}),
+      })
+      conn.write(JSON.stringify({
+        ok: false,
+        error: 'No pude enviar el mensaje por WhatsApp. Vuelve a intentarlo en un momento; si sigue fallando, System 3 revisará la conexión.',
+        cause: 'send',
+        errorClass,
+      }) + '\n')
     }
     return
   }
@@ -1149,7 +1149,14 @@ async function handleIPCCommand(raw, conn) {
       groups.sort((a, b) => a.name.localeCompare(b.name))
       conn.write(JSON.stringify({ ok: true, groups, total: groups.length }) + '\n')
     } catch (err) {
-      conn.write(JSON.stringify({ ok: false, error: err.message }) + '\n')
+      const rawName = typeof err?.name === 'string' ? err.name : 'Error'
+      const errorClass = /^[A-Za-z0-9_.-]{1,64}$/.test(rawName) ? rawName : 'Error'
+      conn.write(JSON.stringify({
+        ok: false,
+        error: 'No pude consultar los grupos de WhatsApp. Vuelve a intentarlo en un momento.',
+        cause: 'groups',
+        errorClass,
+      }) + '\n')
     }
     return
   }
@@ -1757,10 +1764,8 @@ async function _connect() {
 
       // Signal decryption failure. Baileys surfaces these as a CIPHERTEXT stub
       // (messageStubType === 2) on the normal upsert path, carrying the jid and
-      // the literal reason. This is the earliest available drift signal: during
-      // the Aug-2026 outage it would have fired within the first hour, where
-      // inbound silence needs 18h to become conclusive. The old code discarded
-      // it one line below, at `if (!text) continue`.
+      // the literal reason. This is the positive evidence used for DRIFT; the
+      // old code discarded it one line below, at `if (!text) continue`.
       if (msg.messageStubType === 2) {
         pushDecryptFail(jid, msg.messageStubParameters?.[0] ?? 'unknown')
       }
@@ -1788,6 +1793,9 @@ async function _connect() {
         } else {
           lastInboundRealAt = new Date().toISOString()
           inboundRing.push({ ts: Date.now(), jid: jidBare(jid) })
+          // A real inbound can clear a decrypt-driven DRIFT once its rolling
+          // failure count has fallen below threshold; do not wait for reconnect.
+          _recomputeDaemonState('message.inbound')
         }
         appended++
 
@@ -1923,6 +1931,7 @@ function startPeriodicTasks() {
     heartbeatWriting = true
     if (!signalSince) { signalSince = new Date().toISOString(); saveState() }
     pruneRings()
+    _recomputeDaemonState('health.pulse')
     const heartbeatTemp = `${HEARTBEAT_FILE}.tmp-${process.pid}`
     fs.writeFile(heartbeatTemp, JSON.stringify({
       ts: new Date().toISOString(),

@@ -611,10 +611,8 @@ def _fix_create_logs_dir() -> tuple[bool, str]:
 # window was a real outage. 18h therefore gives zero false positives on the
 # historical record, while a 12h threshold would have produced ~12 false
 # alarms per year. Re-derive with `wa-fix.py inbound` before changing these.
-INBOUND_WARN_HOURS = 9
-INBOUND_FAIL_HOURS = 18
-INBOUND_JIDS_WARN = 8    # median day sees 44 distinct conversations
-INBOUND_JIDS_FAIL = 3    # only 2 of 191 days ever went below 5
+INBOUND_WARN_HOURS = 18
+INBOUND_JIDS_WARN = 8    # low diversity is a notice, not proof of a failure
 DECRYPT_WARN_1H = 5
 DECRYPT_FAIL_1H = 30
 
@@ -631,79 +629,52 @@ def _fmt_age(seconds: float) -> str:
 
 
 def _check_inbound_freshness(hb: dict | None) -> CheckResult:
-    """THE check. Everything else in this file measures liveness or config —
-    whether the daemon breathes, not whether it does its job.
+    """Report inbound silence and diversity as notices, never repair evidence.
 
-    For 28 days in Aug-2026 every other check passed while reception was
-    completely dead. `doctor` was actually run on day 25 and reported
-    12 passed / 0 failed. That is worse than no monitoring: it is a green
-    light that closes the investigation.
-
-    This check is first in the list and is the only one whose failure can veto
-    a healthy verdict. It reads the inbound-only signal the daemon publishes;
-    it never infers reception from sends, because sends worked every day of
-    the outage.
+    Only a positive failure signal such as steady-state decrypt errors can
+    justify re-pairing. Quiet accounts must remain sendable.
     """
     PASS, WARN, FAIL, UNKNOWN = "PASS", "WARN", "FAIL", "UNKNOWN"
-    manual = [
-        "Reception is dead but the process is fine — this is almost always",
-        "Signal session drift, which only a re-pair can clear:",
-        "",
-        f"    python3 '{Path(__file__).resolve()}' repair",
-        "",
-        "Needs your phone in hand (QR scan) and takes about 6 minutes.",
-    ]
     if hb is None:
         return CheckResult(UNKNOWN, "inbound-freshness",
-                           "No heartbeat file — cannot tell whether messages are arriving. "
-                           "Absence of evidence is not health.",
-                           fix_manual=manual)
+                           "No heartbeat file — inbound silence cannot be measured.")
     if "lastInboundRealAt" not in hb:
         return CheckResult(UNKNOWN, "inbound-freshness",
                            "Daemon predates inbound/outbound signal separation (no "
                            "lastInboundRealAt in heartbeat). Reception cannot be verified — "
-                           "update the daemon.",
-                           fix_manual=manual)
+                           "update the daemon.")
 
     last = hb.get("lastInboundRealAt")
     jids = hb.get("inboundRealJids24h", 0)
     n24 = hb.get("inboundReal24h", 0)
-    if not last:
+    quiet_origin = last or hb.get("signalSince") or hb.get("daemonStartedAt")
+    if not quiet_origin:
         return CheckResult(UNKNOWN, "inbound-freshness",
-                           "No real inbound message recorded yet since this signal was "
-                           "introduced. Re-check in a few hours.",
-                           fix_manual=manual)
+                           "No real inbound message or observation start time is available.")
     try:
-        ts = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+        ts = datetime.fromisoformat(str(quiet_origin).replace("Z", "+00:00"))
         age = (datetime.now(timezone.utc) - ts).total_seconds()
     except (ValueError, TypeError):
         return CheckResult(UNKNOWN, "inbound-freshness",
-                           f"Unparseable lastInboundRealAt: {last!r}", fix_manual=manual)
+                           f"Unparseable inbound observation time: {quiet_origin!r}")
 
     hrs = age / 3600.0
-    ctx = (f"last real inbound {_fmt_age(age)} ago; {n24} msgs from {jids} contacts in 24h "
-           f"(reference: 16.9h, the longest quiet gap on the vault these thresholds were tuned on)")
+    if last:
+        ctx = f"last real inbound {_fmt_age(age)} ago; {n24} msgs from {jids} contacts in 24h"
+    else:
+        ctx = f"no real inbound yet; observation started {_fmt_age(age)} ago"
     if not hb.get("signalWindowComplete"):
         ctx += " [24h window still filling]"
-    if hrs >= INBOUND_FAIL_HOURS:
-        return CheckResult(FAIL, "inbound-freshness",
-                           f"DEAF — {ctx}. Nothing has reached the vault in "
-                           f"{_fmt_age(age)}; outbound may still work, which is exactly "
-                           f"how the Aug-2026 outage hid for 28 days.",
-                           fix_manual=manual)
-    # Contact-diversity rules only apply once a full 24h window has actually
-    # been observed. A freshly deployed daemon has empty counters, which is
-    # indistinguishable from a dead one — and a false alarm on night one is
-    # how a monitoring channel gets muted forever.
     window_ready = bool(hb.get("signalWindowComplete"))
-    if window_ready and jids < INBOUND_JIDS_FAIL and hrs >= INBOUND_WARN_HOURS:
-        return CheckResult(FAIL, "inbound-freshness",
-                           f"DEAF — only {jids} distinct contacts in 24h ({ctx}).",
-                           fix_manual=manual)
-    if hrs >= INBOUND_WARN_HOURS or (window_ready and jids < INBOUND_JIDS_WARN):
+    if hrs >= INBOUND_WARN_HOURS:
         return CheckResult(WARN, "inbound-freshness",
-                           f"Quiet — {ctx}. Not yet conclusive; alert fires at "
-                           f"{INBOUND_FAIL_HOURS}h.")
+                           f"Quiet — {ctx}. Silence alone does not indicate a failure.")
+    # Contact diversity is only meaningful after the full observation window.
+    if window_ready and jids < INBOUND_JIDS_WARN:
+        return CheckResult(WARN, "inbound-freshness",
+                           f"Low inbound diversity ({jids} distinct contacts in 24h; {ctx}).")
+    if not last:
+        return CheckResult(PASS, "inbound-freshness", f"{ctx}; no 18h silence notice yet.")
     return CheckResult(PASS, "inbound-freshness", f"receiving — {ctx}")
 
 
@@ -711,8 +682,7 @@ def run_checks() -> list[CheckResult]:
     PASS, WARN, FAIL, UNKNOWN = "PASS", "WARN", "FAIL", "UNKNOWN"
     results: list[CheckResult] = []
 
-    # 0. THE check: is anyone actually reaching us? First, and the only one
-    #    allowed to veto a green verdict. See _check_inbound_freshness.
+    # 0. Inbound silence and diversity are notices only. See _check_inbound_freshness.
     _hb_for_inbound, _ = _read_heartbeat()
     results.append(_check_inbound_freshness(_hb_for_inbound))
 
@@ -975,23 +945,24 @@ def run_checks() -> list[CheckResult]:
                 f"{d1h} steady-state decrypt failures in the last hour "
                 f"({d_raw} including post-restart churn, {d24} in 24h)"))
 
-    # 10b. Daemon state machine. The recovery skill instructs the agent to look
-    # for `state: DRIFT_DETECTED`, but that string appeared nowhere in doctor's
-    # output — the daemon computed the state and the tool threw it away. A
-    # contract the tool never fulfils is worse than no contract.
+    # 10b. Daemon state machine. DRIFT_DETECTED now means positive evidence of
+    # Signal failures (steady-state undecryptable messages), not inbound silence.
+    # The inbound-freshness check above still reports silence independently.
     _st = _ipc_status() or {}
     _st_hb, _ = _read_heartbeat()
     dstate = _st.get("state") or (_st_hb or {}).get("state")
     recon = _st.get("reconnectsInWindow", (_st_hb or {}).get("reconnectsInWindow", 0))
     sends = _st.get("successfulSendsInWindow", (_st_hb or {}).get("successfulSendsInWindow", 0))
+    ddec = _st.get("decryptFail1hSteady", (_st_hb or {}).get("decryptFail1hSteady", "?"))
     if dstate is None:
         results.append(CheckResult(UNKNOWN, "daemon-state", "daemon did not report a state"))
     elif dstate == "DRIFT_DETECTED":
         results.append(CheckResult(
             FAIL, "daemon-state",
-            f"state: DRIFT_DETECTED (reconnects={recon}, successful sends={sends} in the "
-            f"5-minute window). The daemon is refusing sends because they would land in "
-            f"'waiting for this message' on the recipient's phone.",
+            f"state: DRIFT_DETECTED (steady-state decrypt failures={ddec}/h; "
+            f"reconnects={recon}, successful sends={sends} in the 5-minute window). "
+            f"The daemon is refusing sends because decrypt failures reached the failure "
+            f"threshold. Inbound silence alone does not block sends.",
             fix_manual=[
                 "Re-pair to reset the Signal sessions:",
                 f"    python3 '{Path(__file__).resolve()}' repair",
@@ -1216,7 +1187,7 @@ def run_checks() -> list[CheckResult]:
 EXIT_OK, EXIT_DEGRADED, EXIT_NEEDS_HUMAN, EXIT_ABORTED, EXIT_ERROR = 0, 1, 2, 3, 4
 
 # Checks whose failure cannot be fixed without the user's phone in hand.
-_NEEDS_HUMAN = {"inbound-freshness", "session-keys", "daemon-state", "auth-dir", "key-inventory"}
+_NEEDS_HUMAN = {"session-keys", "daemon-state", "auth-dir", "key-inventory"}
 
 
 def _verdict(results: list[CheckResult]) -> tuple[str, str, int]:

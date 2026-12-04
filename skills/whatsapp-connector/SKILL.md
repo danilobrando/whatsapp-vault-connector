@@ -99,14 +99,13 @@ Read two fields. Do not parse the prose, and do not invent your own criteria.
 Exit codes match: `0` healthy · `1` degraded, auto-fixable · `2` needs their
 phone · `3` aborted · `4` hard error.
 
-### The check that matters
+### Silence is a notice
 
-`inbound-freshness` is first in the list and the only one that can veto a
-healthy verdict. Every other check measures whether the daemon is breathing;
-this one asks whether messages actually arrive. In August 2026 all the others
-passed for 28 days while nothing came in.
-
-If it says `DEAF`, sending may well still work — that is not evidence of health.
+`inbound-freshness` reports `WARN` after 18 hours without a real inbound, and
+for low diversity after a complete observation window. `QUIET` / `WARN` is a
+notice only: do not run `fix` or `repair` for silence alone. A warning by itself
+keeps `escalate: none`; act only when another positive failure cause sets
+`escalate` to `fix` or `repair`.
 
 ### Re-pairing
 

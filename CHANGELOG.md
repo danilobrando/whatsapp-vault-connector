@@ -23,6 +23,12 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 - Pin Baileys to 6.7.24 across both packages. A rehearsal with a real account (30-Nov) moved 6.17.16 credentials to 6.7.24 without a new QR, and `--rollback` returned to 6.17.16 connected.
 - Move the MCP SDK to its own opt-in lockfile at 1.32.2; default installs retain platform optional dependencies such as sharp.
 
+## [3.1.3] — In progress
+
+### Fixed
+- Send failures no longer expose Baileys exception text over IPC or MCP; callers receive fixed public copy and a bounded error class.
+- Long inbound silence remains visible in daemon health but no longer blocks sends; after 18 hours it is a `QUIET` notice even before the first inbound. `wa-fix.py` reports silence and low contact diversity as `WARN`, with `escalate: none` when either is the only signal. `DRIFT_DETECTED` requires 30 steady-state decryption failures in an hour. The daemon reevaluates on real inbound messages, history sync, each health heartbeat, and immediately before a send guard so expired evidence clears without a reconnect. Failed sends write a `send.failed` audit containing only the error class / Boom code and do not affect state. A decrypt-based rejection gives IPC a structured `cause` and the agreed public Spanish text; MCP passes that text through without its internal error prefix. Its `QUIET` status, including a connection with no inbound yet, is not degraded by silence alone. Recovery skills treat silence as a notice; positive failure evidence is required before escalating.
+
 ## [3.0.1] — 2026-10-13
 
 ### Fixed — Windows only

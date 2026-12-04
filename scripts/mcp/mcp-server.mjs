@@ -301,6 +301,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (resp.ok) {
           results = resp.groups || []
           usedSource = 'live'
+        } else if (resp.cause) {
+          return {
+            content: [{ type: 'text', text: 'No pude consultar los grupos de WhatsApp. Vuelve a intentarlo en un momento.' }],
+            isError: true,
+          }
         } else if (source === 'live') {
           return { content: [{ type: 'text', text: `Live group fetch failed: ${resp.error}` }], isError: true }
         }
@@ -364,6 +369,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const tag = resolved.kind === 'group' ? 'group' : 'contact'
         return { content: [{ type: 'text', text: `Message sent to ${tag} ${resolved.displayName} (${resolved.jid})` }] }
       }
+      if (resp.cause === 'decrypt') {
+        return {
+          content: [{
+            type: 'text',
+            text: 'No pude enviar porque detecté fallos en la conexión de WhatsApp. '
+              + 'System 3 está revisándola y te avisará cuando puedas volver a intentar',
+          }],
+          isError: true,
+        }
+      }
+      if (resp.cause) {
+        return {
+          content: [{
+            type: 'text',
+            text: 'No pude enviar el mensaje por WhatsApp. Vuelve a intentarlo en un momento; si sigue fallando, System 3 revisará la conexión.',
+          }],
+          isError: true,
+        }
+      }
       return { content: [{ type: 'text', text: `Send failed: ${resp.error}` }], isError: true }
     } catch (err) {
       return { content: [{ type: 'text', text: err.message }], isError: true }
@@ -384,12 +408,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const inAgeH = resp.lastInboundRealAt
           ? (Date.now() - new Date(resp.lastInboundRealAt).getTime()) / 3600000
           : null
+        const quietForH = Number.isFinite(resp.quietForHours) ? resp.quietForHours : inAgeH
+        const quietAgeText = Number.isFinite(quietForH) ? `${quietForH.toFixed(1)}h` : '18h or more'
+        const inboundQuiet = resp.inboundQuiet === true || (quietForH !== null && quietForH >= 18)
         let verdict, degraded = false
         if (!resp.connected) { verdict = 'DISCONNECTED'; degraded = true }
         else if (resp.state === 'DRIFT_DETECTED') { verdict = 'DRIFT — sends are being refused'; degraded = true }
-        else if (inAgeH === null) { verdict = 'UNKNOWN — no inbound signal yet'; degraded = true }
-        else if (inAgeH >= 18) { verdict = `DEAF — no real inbound for ${inAgeH.toFixed(1)}h`; degraded = true }
-        else if (inAgeH >= 9) { verdict = `QUIET — last real inbound ${inAgeH.toFixed(1)}h ago` }
+        else if (inboundQuiet && inAgeH === null) { verdict = `QUIET — no real inbound yet for ${quietAgeText}; silence alone does not block sends` }
+        else if (inboundQuiet) { verdict = `QUIET — last real inbound ${(quietForH ?? inAgeH).toFixed(1)}h ago; silence alone does not block sends` }
+        else if (inAgeH === null) { verdict = 'CONNECTED — no real inbound yet' }
+        else if (inAgeH >= 18) { verdict = `QUIET — last real inbound ${inAgeH.toFixed(1)}h ago; silence alone does not block sends` }
+        else if (inAgeH >= 9) { verdict = `CONNECTED — last real inbound ${inAgeH.toFixed(1)}h ago` }
         else { verdict = 'RECEIVING' }
         return {
           content: [{
@@ -398,6 +427,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               `VERDICT: ${verdict}`,
               `State: ${resp.state}   Connected: ${resp.connected ? 'yes' : 'no'}   Uptime: ${upHrs}h ${upMin}m`,
               `Last real inbound: ${resp.lastInboundRealAt || 'none'}`,
+              `Inbound age: ${Number.isFinite(quietForH) ? quietAgeText : 'unknown'}`,
               `Inbound 24h: ${resp.inboundReal24h ?? '?'} msgs from ${resp.inboundRealJids24h ?? '?'} contacts`,
               `Decrypt failures: ${resp.decryptFail1h ?? '?'}/h  (${resp.decryptFail24h ?? '?'} in 24h)`,
               `Last outbound: ${resp.lastOutboundAt || 'none'}   own echo: ${resp.lastOwnEchoAt || 'none'}`,

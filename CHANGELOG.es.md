@@ -20,6 +20,12 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 - Baileys queda fijado en 6.7.24 para ambos paquetes. Un ensayo con una cuenta real (30-nov) pasó credenciales de 6.17.16 a 6.7.24 sin QR nuevo, y `--rollback` volvió a 6.17.16 conectado.
 - El SDK MCP queda en su propio lockfile de instalación opcional, en 1.32.2; la instalación predeterminada conserva los opcionales de plataforma como sharp.
 
+## [3.1.3] — En curso
+
+### Corregido
+- Los fallos de envío ya no exponen excepciones de Baileys por IPC ni MCP: devuelven texto público fijo y una clase de error acotada.
+- El silencio entrante sigue visible sin bloquear envíos: desde las 18 h aparece como aviso `QUIET`, incluso antes del primer entrante. `wa-fix.py` informa el silencio y la baja diversidad como `WARN`; si son la única señal, `escalate: none`. `DRIFT_DETECTED` exige 30 fallos de descifrado en estado estable dentro de una hora. El daemon reevalúa al recibir entrantes reales, procesar historial, en cada pulso de salud y justo antes de guardar un envío, para liberar evidencia vencida sin reconectar. Los envíos fallidos dejan `send.failed` con solo la clase de error / código Boom y no cambian el estado. Un rechazo por descifrado entrega una causa estructurada por IPC y el texto público acordado; MCP lo muestra sin prefijo ni error interno. El estado MCP `QUIET`, incluso sin entrantes previos, no se degrada solo por silencio. Las skills tratan el silencio como aviso: solo una causa positiva permite escalar.
+
 ## [3.0.1] — 2026-10-13
 
 ### Corregido — solo Windows

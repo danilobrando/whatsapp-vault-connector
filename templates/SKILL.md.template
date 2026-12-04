@@ -84,9 +84,11 @@ Read two fields and nothing else:
 Exit codes: `0` healthy · `1` degraded auto-fixable · `2` needs the user's
 phone · `3` aborted · `4` hard error.
 
-`inbound-freshness` is always first and is the only check that can veto a
-healthy verdict — every other check measures liveness, not whether messages
-actually arrive.
+`inbound-freshness` reports a `WARN` after 18 hours without a real inbound and
+for low diversity after a complete observation window. `QUIET` / `WARN` is a
+notice only: do not run `fix` or `repair` for silence alone. A warning by itself
+keeps `escalate: none`; act only when another positive failure cause sets
+`escalate` to `fix` or `repair`.
 
 **When `escalate` is `repair`:**
 
@@ -238,4 +240,4 @@ If `~/.claude/settings.json` already exists with other hooks, merge the new one 
 | Session keys drifted (Bad MAC/PreKeyError) | No | Run `wa-fix repair` (resets Signal sessions) |
 | Code identity is legacy "Desktop" | No | Run `wa-fix repair` (slot conflict with WhatsApp Desktop) |
 | Persistent high disconnect rate (>4/h) | No | Run `wa-fix repair`; if persists, network troubleshooting |
-| Drift detected (state == DRIFT_DETECTED) | No | Run `wa-fix repair` |
+| Drift detected (state == DRIFT_DETECTED after steady-state decrypt failures reach the threshold) | No | Run `wa-fix repair` |
