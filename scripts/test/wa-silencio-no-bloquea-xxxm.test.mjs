@@ -478,3 +478,145 @@ test('ac005 thresholds, reconnection state and IPC contract remain intact; sessi
     assert.equal(python.session[2], 2)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
+
+// AC-006 record from the Mac cell (4-dic-2026, test account, numbers redacted).
+// The verdict is recomputed from these raw events; nothing here is mocked.
+const AC006_ACTA = {
+  "cell": "S3-1054 AC-006, Mac, connector 3.1.3 ce6a508, test account (numbers redacted)",
+  "silenceMethod": "daemon stopped; persisted lastInboundRealAt set 19 h back; daemon restarted on the real socket",
+  "events": [
+    {
+      "t": "2026-12-04T11:13:53-05:00",
+      "label": "base-tras-vincular",
+      "state": "CONNECTED",
+      "connected": true,
+      "quietForHours": 0.01,
+      "inboundQuiet": false,
+      "inboundReal1h": 0
+    },
+    {
+      "t": "2026-12-04T11:16:14-05:00",
+      "label": "tras-2-entrantes",
+      "state": "CONNECTED",
+      "connected": true,
+      "quietForHours": 0.004,
+      "inboundQuiet": false,
+      "inboundReal1h": 2
+    },
+    {
+      "t": "2026-12-04T11:16:20-05:00",
+      "label": "envio-normal",
+      "state": "CONNECTED",
+      "connected": true,
+      "quietForHours": 0.006,
+      "inboundQuiet": false,
+      "inboundReal1h": 2,
+      "send": {
+        "ok": true
+      }
+    },
+    {
+      "t": "2026-12-04T11:17:27-05:00",
+      "label": "silencio-19h-tras-reinicio",
+      "state": "CONNECTED",
+      "connected": true,
+      "quietForHours": 19.015,
+      "inboundQuiet": true,
+      "inboundReal1h": 2
+    },
+    {
+      "t": "2026-12-04T11:17:33-05:00",
+      "label": "envio-con-silencio-19h",
+      "state": "CONNECTED",
+      "connected": true,
+      "quietForHours": 19.017,
+      "inboundQuiet": true,
+      "inboundReal1h": 2,
+      "send": {
+        "ok": true
+      }
+    },
+    {
+      "t": "2026-12-04T11:31:33-05:00",
+      "label": "tras-entrante-post-silencio",
+      "state": "CONNECTED",
+      "connected": true,
+      "quietForHours": 0.004,
+      "inboundQuiet": false,
+      "inboundReal1h": 4
+    },
+    {
+      "t": "2026-12-04T11:31:55-05:00",
+      "label": "tras-reconexion",
+      "state": "CONNECTED",
+      "connected": true,
+      "quietForHours": 0.01,
+      "inboundQuiet": false,
+      "inboundReal1h": 4
+    },
+    {
+      "t": "2026-12-04T11:31:55-05:00",
+      "label": "envio-tras-reconexion",
+      "state": "CONNECTED",
+      "connected": true,
+      "quietForHours": 0.01,
+      "inboundQuiet": false,
+      "inboundReal1h": 4,
+      "send": {
+        "ok": true
+      }
+    }
+  ],
+  "mcp": {
+    "status": {
+      "isError": false,
+      "verdictLine": "VERDICT: RECEIVING"
+    },
+    "send": {
+      "isError": false
+    }
+  }
+}
+
+export function ac006Verdict(acta) {
+  const ev = acta.events
+  const problems = []
+  let prev = 0
+  for (const e of ev) {
+    const ts = Date.parse(e.t)
+    if (!Number.isFinite(ts)) problems.push(`missing time: ${e.label}`)
+    if (ts < prev) problems.push(`time goes back: ${e.label}`)
+    prev = ts
+    for (const v of Object.values(e).concat(Object.values(e.send || {}))) {
+      if (typeof v === 'string' && /\d{7,}/.test(v)) problems.push(`phone-like data in ${e.label}`)
+    }
+  }
+  const quiet = ev.find(e => e.quietForHours >= 18)
+  if (!quiet) problems.push('no event after 18 h of silence')
+  else {
+    if (!quiet.inboundQuiet) problems.push('silence not reported')
+    if (quiet.state === 'DRIFT_DETECTED') problems.push('silence blocked sends')
+    const sendQuiet = ev.find(e => e.send && Date.parse(e.t) >= Date.parse(quiet.t) && e.quietForHours >= 18)
+    if (!sendQuiet || sendQuiet.send.ok !== true) problems.push('no accepted send during silence')
+    const after = ev.find(e => Date.parse(e.t) > Date.parse(quiet.t) && e.inboundReal1h > 0 && e.quietForHours < 1)
+    if (!after || after.inboundQuiet) problems.push('inbound did not clear the silence notice')
+  }
+  const rec = ev.findIndex(e => /reconexion/.test(e.label))
+  const sendAfterRec = rec >= 0 && ev.slice(rec).find(e => e.send)
+  if (!sendAfterRec || sendAfterRec.send.ok !== true) problems.push('no accepted send after reconnect')
+  if (!ev.some(e => e.send?.ok === true && e.quietForHours < 18)) problems.push('no normal accepted send')
+  if (acta.mcp.status.isError || acta.mcp.send.isError) problems.push('MCP reported an error')
+  return problems
+}
+
+test('ac006 Mac cell record: silence visible, sends accepted before/after 18 h, inbound and reconnect', () => {
+  assert.deepEqual(ac006Verdict(AC006_ACTA), [])
+  // Mutant: the record claims success but the send during silence was rejected.
+  const rejected = structuredClone(AC006_ACTA)
+  rejected.events.find(e => e.send && e.quietForHours >= 18).send = { ok: false, cause: 'decrypt' }
+  assert.ok(ac006Verdict(rejected).includes('no accepted send during silence'))
+  // Mutant: phone-like data leaks into the record.
+  const leaky = structuredClone(AC006_ACTA)
+  leaky.events[0].label = 'contact 3001234567'
+  assert.ok(ac006Verdict(leaky).some(p => p.startsWith('phone-like data')))
+})
