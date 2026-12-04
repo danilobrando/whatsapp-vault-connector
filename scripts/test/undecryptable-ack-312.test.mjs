@@ -27,7 +27,8 @@ const { makeMutex } = await import(new URL('../Utils/make-mutex.js', original))
 const { proto } = await import(new URL('../../WAProto/index.js', original))
 
 const wait = () => delay(80)
-async function setup({ kind = 'fail', offline = false, maxMsgRetryCount = 5, env = {}, rejectAck = false, buffer = false } = {}) {
+const compileBlock = edit => new Function(`${edit(block)}\nreturn protectUndecryptableAck`)()
+async function setup({ kind = 'fail', offline = false, maxMsgRetryCount = 5, env = {}, rejectAck = false, buffer = false, implementation = protectUndecryptableAck } = {}) {
   const frames = []
   const results = []
   const ws = Object.assign(new EventEmitter(), { isOpen: true })
@@ -35,6 +36,7 @@ async function setup({ kind = 'fail', offline = false, maxMsgRetryCount = 5, env
   let decryptResult = kind
   const lidResults = []
   const generalResults = []
+  let rejectAckCount = rejectAck ? Infinity : 0
   const placeholderResendCache = { get: () => true, set() {}, del() {} }
   let queued = []
   const base = {
@@ -42,7 +44,7 @@ async function setup({ kind = 'fail', offline = false, maxMsgRetryCount = 5, env
     info() {}, debug() {},
   }
   let receiver
-  const hook = protectUndecryptableAck(base, { env, current: () => ws.isOpen, report: failed => results.push(failed), reportLid: failed => lidResults.push(failed), reportGeneral: failed => generalResults.push(failed) })
+  const hook = implementation(base, { env, current: () => ws.isOpen, report: failed => results.push(failed), reportLid: failed => lidResults.push(failed), reportGeneral: failed => generalResults.push(failed) })
   const transport = {
     ws, ev, processingMutex: makeMutex(),
     authState: { creds: { me: { id: '002@s.whatsapp.net' }, account: {}, registrationId: 7 }, keys: { transaction: fn => fn() } },
@@ -52,7 +54,7 @@ async function setup({ kind = 'fail', offline = false, maxMsgRetryCount = 5, env
     } },
     onUnexpectedError(err) { throw err },
     async sendNode(node) {
-      if (rejectAck && node.tag === 'ack') throw Error('synthetic ACK failure')
+      if (rejectAckCount > 0 && node.tag === 'ack') { rejectAckCount--; throw Error('synthetic ACK failure') }
       frames.push(node)
     },
     async upsertMessage(msg, type) { ev.emit('messages.upsert', { messages: [msg], type }) },
@@ -64,7 +66,7 @@ async function setup({ kind = 'fail', offline = false, maxMsgRetryCount = 5, env
   const node = (originalAttrs) => ({ tag: 'message', attrs: originalAttrs, content: [{ tag: 'enc', attrs: { type: 'msg' }, content: Buffer.from([0]) }] })
   const emit = (originalAttrs = attrs) => { if (buffer) queued.push(node(originalAttrs)); else ws.emit('CB:message', node(originalAttrs)) }
   const flush = () => { for (const item of queued) ws.emit('CB:message', item); queued = [] }
-  return { frames, results, lidResults, generalResults, ws, ev, hook, emit, flush, attrs, setDecrypt: (result = 'ok') => { decryptResult = result }, receiver }
+  return { frames, results, lidResults, generalResults, ws, ev, hook, emit, flush, attrs, setDecrypt: (result = 'ok') => { decryptResult = result }, setRejectAckCount: value => { rejectAckCount = value }, receiver }
 }
 
 test('direct and queued offline retry ACKs follow receipts exactly once', async () => {
@@ -231,7 +233,7 @@ test('Baileys sender receipt log contract identifies the fields and the sendNode
   assert.match(readFileSync(sender, 'utf8'), /logger\.debug\(\{ attrs: node\.attrs, messageIds \}, 'sending receipt for messages'\);\s*await sendNode\(node\)/)
 })
 
-test('only matching originals from the current socket can be consumed, with at most 500 retained', async () => {
+test('only matching originals from the current socket can be consumed, with at most 10000 retained', async () => {
   const frames = []
   const open = () => {
     const ws = new EventEmitter()
@@ -244,7 +246,7 @@ test('only matching originals from the current socket can be consumed, with at m
     return { ws, guard, remember, receipt }
   }
   const old = open()
-  for (let i = 0; i <= 500; i++) old.remember(String(i))
+  for (let i = 0; i <= 10000; i++) old.remember(String(i))
   old.receipt('0')
   old.receipt('1', { recipient: 'correct@lid' })
   old.receipt('1', { to: 'different@lid' })
@@ -402,13 +404,14 @@ test('same-id routing conflicts in from, participant or recipient remain ambiguo
   const pairs = [
     [{ id: 'from-conflict', from: 'one@s.whatsapp.net', recipient: 'chat@lid', type: 'text' }, { from: 'two@s.whatsapp.net' }],
     [{ id: 'participant-conflict', from: '123@g.us', recipient: 'chat@lid', participant: 'one@lid', type: 'media' }, { participant: 'two@lid' }],
-    [{ id: 'recipient-conflict', from: 'self@s.whatsapp.net', recipient: 'one@lid', type: 'text' }, { recipient: 'two@lid' }],
+    [{ id: 'recipient-conflict', from: 'self@s.whatsapp.net', recipient: 'one@bot', type: 'text' }, { recipient: 'two@bot' }],
   ]
   for (const [original, changes] of pairs) {
     const conflicting = { ...original, ...changes }
     ws.emit('CB:message', { tag: 'message', attrs: original })
     ws.emit('CB:message', { tag: 'message', attrs: conflicting })
-    for (const target of [original.recipient, conflicting.recipient]) {
+    const targetFor = attrs => attrs.from.endsWith('@g.us') || attrs.recipient?.endsWith('@bot') ? attrs.from : attrs.recipient
+    for (const target of [targetFor(original), targetFor(conflicting)]) {
       hook.logger.debug({ attrs: { id: original.id, to: target }, messageIds: [original.id] }, 'sending receipt for messages')
     }
   }
@@ -446,8 +449,10 @@ test('general ACK follows successful receipts with the original stanza attrs', a
     [{ id: 'direct-inactive', from: 'peer@s.whatsapp.net', type: 'text', t: '1' }, 'inactive'],
     [{ id: 'direct-active', from: 'active@s.whatsapp.net', type: 'text', t: '1' }, undefined],
     [{ id: 'group-lid-media', from: '123@g.us', participant: '456@lid', type: 'media', t: '1' }, 'inactive'],
+    [{ id: 'group-with-recipient', from: '123@g.us', participant: '456@lid', recipient: 'unexpected@lid', type: 'media', t: '1' }, 'inactive'],
     [{ id: 'own-lid', from: '002:3@s.whatsapp.net', recipient: '004@lid', type: 'image', t: '1' }, 'sender'],
     [{ id: 'own-pn', from: '002:3@s.whatsapp.net', recipient: '004@s.whatsapp.net', type: 'text', t: '1' }, 'sender'],
+    [{ id: 'own-meta-ai', from: '002:3@s.whatsapp.net', recipient: '123@bot', type: 'text', t: '1' }, 'sender'],
     [{ id: 'peer-category', from: 'peer-category@s.whatsapp.net', category: 'peer', type: 'text', t: '1' }, 'peer_msg'],
   ]
   for (const [attrs, receiptType] of cases) {
@@ -470,6 +475,117 @@ test('general ACK follows successful receipts with the original stanza attrs', a
   assert.equal(c.generalResults.length, cases.length - 1) // malformed LID sender ACK uses the existing counter
   assert.deepEqual(c.lidResults, [false])
   c.hook.close()
+})
+
+test('the decoded chat keeps group recipient and own Meta AI receipts matched', async () => {
+  const inputs = [
+    { id: 'group-recipient-chat', from: '123@g.us', participant: '456@lid', recipient: 'unexpected@lid', type: 'media', t: '1' },
+    { id: 'own-meta-chat', from: '002:3@s.whatsapp.net', recipient: '123@bot', type: 'text', t: '1' },
+  ]
+  async function run(implementation) {
+    const c = await setup({ kind: 'ok', implementation })
+    for (const attrs of inputs) c.emit(attrs)
+    await wait()
+    const acks = c.frames.filter(frame => frame.tag === 'ack' && frame.attrs.class === 'message')
+      .map(frame => [frame.attrs.id, frame.attrs.to])
+    c.hook.close()
+    return acks
+  }
+  const expected = [['group-recipient-chat', '123@g.us'], ['own-meta-chat', '002:3@s.whatsapp.net']]
+  assert.deepEqual(await run(protectUndecryptableAck), expected)
+
+  const wrongRecipientWins = compileBlock(code => code.replace(/const chatOf = attrs => \{[\s\S]*?\n  \}/, 'const chatOf = attrs => attrs?.recipient || attrs?.from'))
+  const mutated = await run(wrongRecipientWins)
+  assert.throws(() => assert.deepEqual(mutated, expected))
+})
+
+test('unavailable with an enc child that decrypts still gets the general ACK', async () => {
+  async function run(implementation) {
+    const c = await setup({ kind: 'ok', implementation })
+    c.ws.emit('CB:message', {
+      tag: 'message', attrs: { id: 'unavailable-and-enc', from: 'peer@s.whatsapp.net', type: 'text', t: '1' },
+      content: [
+        { tag: 'unavailable', attrs: {} },
+        { tag: 'enc', attrs: { type: 'msg' }, content: Buffer.from([0]) },
+      ],
+    })
+    await wait()
+    const wire = c.frames.map(frame => [frame.tag, frame.attrs.class])
+    c.hook.close()
+    return wire
+  }
+  const expected = [['receipt', undefined], ['ack', 'message']]
+  assert.deepEqual(await run(protectUndecryptableAck), expected)
+  const oldUnavailableFilter = compileBlock(code => code.replace(
+    '(!hasEnc && children.some(child => child?.tag === \'unavailable\'))',
+    'children.some(child => child?.tag === \'unavailable\')',
+  ))
+  const mutated = await run(oldUnavailableFilter)
+  assert.throws(() => assert.deepEqual(mutated, expected))
+})
+
+test('600+ offline stanzas retained before the first receipt all get ACKs', async () => {
+  const count = 601
+  async function run(implementation) {
+    const c = await setup({ kind: 'ok', buffer: true, implementation })
+    for (let i = 0; i < count; i++) {
+      c.emit({ id: `offline-${i}`, from: `peer-${i}@s.whatsapp.net`, type: 'text', t: '1', offline: '1' })
+    }
+    c.flush()
+    const deadline = Date.now() + 3000
+    let acks = []
+    while (acks.length < count && Date.now() < deadline) {
+      await delay(10)
+      acks = c.frames.filter(frame => frame.tag === 'ack' && frame.attrs.class === 'message')
+    }
+    const receipts = c.frames.filter(frame => frame.tag === 'receipt')
+    const result = { ackIds: acks.map(frame => frame.attrs.id), receiptCount: receipts.length }
+    c.hook.close()
+    return result
+  }
+  const expected = { ackIds: Array.from({ length: count }, (_, i) => `offline-${i}`), receiptCount: count }
+  assert.deepEqual(await run(protectUndecryptableAck), expected)
+  const oldLimit = compileBlock(code => code.replace('const maxRemembered = 10000', 'const maxRemembered = 500'))
+  const mutated = await run(oldLimit)
+  assert.throws(() => assert.deepEqual(mutated, expected))
+})
+
+test('a rejected general ACK releases id plus chat for redelivery', async () => {
+  async function run(implementation) {
+    const c = await setup({ kind: 'ok', rejectAck: true, implementation })
+    const attrs = { id: 'retry-general-ack', from: 'peer@s.whatsapp.net', type: 'text', t: '1' }
+    c.emit(attrs)
+    await wait()
+    c.setRejectAckCount(0)
+    c.emit(attrs)
+    await wait()
+    const result = { tags: c.frames.map(frame => frame.tag), reports: [...c.generalResults] }
+    c.hook.close()
+    return result
+  }
+  const expected = { tags: ['receipt', 'receipt', 'ack'], reports: [true, false] }
+  assert.deepEqual(await run(protectUndecryptableAck), expected)
+  const stuckPending = compileBlock(code => code.replace('releasePending()\n      reportResult(true)', 'reportResult(true)'))
+  const mutated = await run(stuckPending)
+  assert.throws(() => assert.deepEqual(mutated, expected))
+})
+
+test('same message id in different chats gets a separate original ACK for each chat', async () => {
+  async function run(implementation) {
+    const c = await setup({ kind: 'ok', implementation })
+    c.emit({ id: 'shared-id', from: 'one@s.whatsapp.net', type: 'text', t: '1' })
+    c.emit({ id: 'shared-id', from: 'two@s.whatsapp.net', type: 'text', t: '1' })
+    await wait()
+    const acks = c.frames.filter(frame => frame.tag === 'ack' && frame.attrs.class === 'message')
+      .map(frame => [frame.attrs.id, frame.attrs.to])
+    c.hook.close()
+    return acks
+  }
+  const expected = [['shared-id', 'one@s.whatsapp.net'], ['shared-id', 'two@s.whatsapp.net']]
+  assert.deepEqual(await run(protectUndecryptableAck), expected)
+  const idOnlyDedup = compileBlock(code => code.replace('dedupKey = JSON.stringify([attrs.id, chat])', 'dedupKey = attrs.id'))
+  const mutated = await run(idOnlyDedup)
+  assert.throws(() => assert.deepEqual(mutated, expected))
 })
 
 test('successful offline-queued messages are acknowledged after their receipt', async () => {
@@ -565,7 +681,10 @@ test('mutating away the general receipt ACK makes the wire assertion fail', asyn
   const compile = code => new Function(`${code}\nreturn protectUndecryptableAck`)()
   const expected = [{ tag: 'message', attrs: { id: 'mutant', from: 'peer@s.whatsapp.net', type: 'media' } }]
   assert.deepEqual(await run(protectUndecryptableAck), expected)
-  const mutant = compile(block.replace('if (attrs) ack(attrs, undefined, isLidSender ? reportLid : reportGeneral)', 'void 0'))
+  const mutant = compile(block.replace(
+    'if (original) ack(original.attrs, undefined, isLidSender ? reportLid : reportGeneral, original.chat)',
+    'void 0',
+  ))
   const mutatedFrames = await run(mutant)
   assert.throws(() => assert.deepEqual(mutatedFrames, expected))
 })

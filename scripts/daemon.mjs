@@ -1348,20 +1348,43 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
   const generalEnabled = env.WA_GENERAL_ACK !== '0'
   const originals = new Map()
   const acknowledged = new Map()
+  const maxRemembered = 10000
   const observing = () => lidEnabled || generalEnabled
   const remember = (map, id, value) => {
     map.delete(id)
     map.set(id, value)
-    if (map.size > 500) map.delete(map.keys().next().value)
+    if (map.size > maxRemembered) map.delete(map.keys().next().value)
   }
-  const chatOf = attrs => attrs?.recipient || attrs?.from
+  const jidMatches = (name, jid, suffix) => {
+    try {
+      const helper = name === 'isJidGroup' && typeof isJidGroup === 'function'
+        ? isJidGroup
+        : typeof baileys !== 'undefined' && typeof baileys?.[name] === 'function'
+          ? baileys[name]
+          : null
+      if (helper) return !!helper(jid)
+    } catch { /* fall back when this Baileys export is unavailable */ }
+    return typeof jid === 'string' && jid.endsWith(suffix)
+  }
+  const chatOf = attrs => {
+    const from = attrs?.from
+    const recipient = attrs?.recipient
+    if (jidMatches('isJidUser', from, '@s.whatsapp.net') || jidMatches('isLidUser', from, '@lid')) {
+      return recipient && !jidMatches('isJidMetaIa', recipient, '@bot') ? recipient : from
+    }
+    if (jidMatches('isJidGroup', from, '@g.us') || jidMatches('isJidBroadcast', from, '@broadcast') ||
+      jidMatches('isJidNewsletter', from, '@newsletter')) return from
+    return undefined
+  }
   const routingDiffers = (left, right) => left.from !== right.from ||
     left.participant !== right.participant || left.recipient !== right.recipient || left.type !== right.type
   const onMessage = (node) => {
     const attrs = node?.attrs
     if (!active || !observing() || node?.tag !== 'message' || !attrs?.id || !attrs.from || attrs.from === 'status@broadcast') return
     const children = Array.isArray(node.content) ? node.content : []
-    if (children.some(child => child?.tag === 'unavailable' || (child?.tag === 'enc' && child.attrs?.type === 'msmsg'))) return
+    const hasEnc = children.some(child => child?.tag === 'enc')
+    if ((!hasEnc && children.some(child => child?.tag === 'unavailable')) ||
+      children.some(child => child?.tag === 'enc' && child.attrs?.type === 'msmsg')) return
     const chat = chatOf(attrs)
     if (typeof chat !== 'string') return
 
@@ -1370,8 +1393,7 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
       record = { entries: [], ambiguousChats: new Set() }
       remember(originals, attrs.id, record)
     }
-    const sameChat = record.entries.filter(entry => entry.chat === chat || entry.attrs.from === attrs.from ||
-      (attrs.recipient && entry.attrs.recipient === attrs.recipient))
+    const sameChat = record.entries.filter(entry => entry.chat === chat)
     if (sameChat.length) {
       // A receipt identifies a stanza by id and chat. If its routing attributes
       // disagree, there is no safe original to acknowledge for that chat.
@@ -1383,27 +1405,51 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
     }
     if (record.entries.length < 4) record.entries.push({ chat, attrs: { ...attrs } })
   }
-  const ack = (attrs, errorCode, reportResult) => {
+  const ack = (attrs, errorCode, reportResult, originalChat) => {
     if (!active || !current() || !socket || !attrs?.id || !attrs?.from || attrs.from === 'status@broadcast') return
-    if (errorCode == null) {
-      if (acknowledged.has(attrs.id)) return
-      remember(acknowledged, attrs.id, true)
-    }
     const target = socket
+    let dedupKey
+    if (errorCode == null) {
+      const chat = originalChat || chatOf(attrs)
+      if (typeof chat !== 'string') return
+      dedupKey = JSON.stringify([attrs.id, chat])
+      if (acknowledged.has(dedupKey)) return
+      remember(acknowledged, dedupKey, { target, pending: true })
+    }
+    const releasePending = () => {
+      if (dedupKey && acknowledged.get(dedupKey)?.target === target) acknowledged.delete(dedupKey)
+    }
     // sendReceipt logs immediately before sendNode. This microtask queues our
     // ACK only after Baileys has submitted the receipt frame to its transport.
     Promise.resolve().then(() => {
-      if (!active || !current() || socket !== target) return false
+      if (!active || !current() || socket !== target) {
+        releasePending()
+        return false
+      }
       return Promise.resolve(target.sendMessageAck({ tag: 'message', attrs }, errorCode)).then(() => true)
-    }).then(sent => { if (sent) reportResult(false) }, () => reportResult(true))
+    }).then(sent => {
+      if (sent) {
+        if (dedupKey && acknowledged.get(dedupKey)?.target === target) {
+          acknowledged.set(dedupKey, { target, pending: false })
+        }
+        reportResult(false)
+      }
+    }, () => {
+      releasePending()
+      reportResult(true)
+    })
       .catch(() => { /* logging must not reject the ACK task */ })
   }
-  const originalForReceipt = receipt => {
+  const takeOriginalForReceipt = receipt => {
     const record = originals.get(receipt?.id)
     const chat = receipt?.recipient || receipt?.to
     if (!record || typeof chat !== 'string' || record.ambiguousChats.has(chat)) return null
     const matches = record.entries.filter(entry => entry.chat === chat)
-    return matches.length === 1 ? matches[0].attrs : null
+    if (matches.length !== 1) return null
+    const [entry] = matches
+    record.entries.splice(record.entries.indexOf(entry), 1)
+    if (record.entries.length === 0) originals.delete(receipt.id)
+    return entry
   }
   const wrap = (target) => new Proxy(target, {
     get(object, property) {
@@ -1429,8 +1475,8 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
             if (eligibleType && Array.isArray(fields?.messageIds) && fields.messageIds.length === 1 && fields.messageIds[0] === receipt?.id) {
               const isLidSender = type === 'sender' && receipt.recipient == null && typeof receipt.to === 'string' && receipt.to.endsWith('@lid')
               if ((isLidSender && lidEnabled) || (!isLidSender && generalEnabled)) {
-                const attrs = originalForReceipt(receipt)
-                if (attrs) ack(attrs, undefined, isLidSender ? reportLid : reportGeneral)
+                const original = takeOriginalForReceipt(receipt)
+                if (original) ack(original.attrs, undefined, isLidSender ? reportLid : reportGeneral, original.chat)
               }
             }
           }
