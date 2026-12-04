@@ -982,6 +982,10 @@ function startIPC() {
 
   const server = net.createServer((conn) => {
     let buffer = ''
+    // A client that gives up before the reply (wa-fix under memory pressure)
+    // closes the socket; writing to it raises EPIPE, which unhandled used to
+    // kill the whole daemon.
+    conn.on('error', (err) => { logger.debug({ code: err?.code }, 'IPC client went away') })
     conn.on('data', (data) => {
       buffer += data.toString()
       const lines = buffer.split('\n')
