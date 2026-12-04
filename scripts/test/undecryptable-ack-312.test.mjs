@@ -756,6 +756,96 @@ test('complete wire ACK attrs match real Baileys sendMessageAck on every origina
   }
 })
 
+for (const firstUnavailable of [true, false]) {
+  test(`redelivery ${firstUnavailable ? 'unavailable + enc -> enc' : 'enc -> unavailable + enc'} ACK matches the stored stanza`, async () => {
+    async function check(implementation) {
+      const c = await setup({ implementation })
+      const upserts = []
+      const stored = []
+      c.ev.on('messages.upsert', ({ messages }) => {
+        upserts.push(...messages)
+        stored.push(...messages.filter(msg => msg.message?.conversation))
+      })
+      const node = (unavailable, t) => ({
+        tag: 'message',
+        attrs: { id: 'marker-redelivery', from: '123@g.us', participant: '456@lid', recipient: 'extra@lid', type: 'media', t },
+        content: [
+          ...(unavailable ? [{ tag: 'unavailable', attrs: {} }] : []),
+          { tag: 'enc', attrs: { type: 'msg' }, content: Buffer.from([0]) },
+        ],
+      })
+      try {
+        c.ws.emit('CB:message', node(firstUnavailable, '1'))
+        await drain()
+        assert.equal(upserts.length, 1)
+        assert.equal(upserts[0].messageStubType, proto.WebMessageInfo.StubType.CIPHERTEXT)
+        assert.deepEqual(stored, [])
+        assert.deepEqual(c.frames.splice(0).map(frame => [frame.tag, frame.attrs.error]),
+          firstUnavailable ? [] : [['receipt', undefined], ['ack', '500']])
+        assert.deepEqual(c.generalResults, [])
+
+        const redelivery = node(!firstUnavailable, '2')
+        c.setDecrypt()
+        c.ws.emit('CB:message', redelivery)
+        await drain()
+        assert.equal(upserts.length, 2)
+        assert.deepEqual(stored.map(msg => [msg.key.id, msg.key.remoteJid, Number(msg.messageTimestamp), msg.message.conversation]),
+          [[redelivery.attrs.id, redelivery.attrs.from, Number(redelivery.attrs.t), 'redelivered text']])
+        const actual = c.frames.splice(0)
+        assert.deepEqual(actual.map(frame => frame.tag), ['receipt', 'ack'])
+        assert.deepEqual(c.generalResults, [false])
+        assert.deepEqual(c.results, firstUnavailable ? [] : [false])
+        // Use the full node that produced the stored message as the oracle.
+        await c.receiver.sendMessageAck(redelivery)
+        const reference = c.frames.splice(0)
+        assert.equal(reference.length, 1)
+        assert.equal(reference[0].tag, 'ack')
+        assert.equal(reference[0].attrs.from, firstUnavailable ? undefined : '002@s.whatsapp.net')
+        assert.deepEqual(actual[1].attrs, reference[0].attrs, 'redelivery ACK must use the latest unavailable marker')
+      } finally { c.hook.close() }
+    }
+    await check(protectUndecryptableAck)
+    const staleMarker = compileBlock(code => replaceRequired(code,
+      "entry.content = children.some(child => child?.tag === 'unavailable') ? [{ tag: 'unavailable', attrs: {} }] : undefined",
+      'void 0'))
+    await assert.rejects(check(staleMarker), { code: 'ERR_ASSERTION', message: /redelivery ACK must use the latest unavailable marker/ })
+  })
+}
+
+test('identical stanzas keep one ACK with complete attrs before and after the first receipt', async () => {
+  for (const unavailable of [false, true]) {
+    const c = await setup({ kind: 'ok' })
+    const stored = []
+    c.ev.on('messages.upsert', ({ messages }) => stored.push(...messages))
+    const node = {
+      tag: 'message',
+      attrs: { id: 'identical-marker', from: '123@g.us', participant: '456@lid', recipient: 'extra@lid', type: 'media', t: '1' },
+      content: [
+        ...(unavailable ? [{ tag: 'unavailable', attrs: {} }] : []),
+        { tag: 'enc', attrs: { type: 'msg' }, content: Buffer.from([0]) },
+      ],
+    }
+    try {
+      c.ws.emit('CB:message', node)
+      c.ws.emit('CB:message', node)
+      await drain()
+      c.ws.emit('CB:message', node)
+      await drain()
+      assert.deepEqual(stored.map(msg => [msg.key.id, msg.message.conversation]),
+        Array.from({ length: 3 }, () => [node.attrs.id, 'redelivered text']))
+      assert.equal(c.frames.filter(frame => frame.tag === 'receipt').length, 3)
+      const actual = c.frames.splice(0).filter(frame => frame.tag === 'ack')
+      assert.equal(actual.length, 1)
+      assert.deepEqual(c.generalResults, [false])
+      assert.deepEqual(c.results, [])
+      await c.receiver.sendMessageAck(node)
+      assert.equal(c.frames.length, 1)
+      assert.equal(c.frames[0].tag, 'ack')
+      assert.deepEqual(actual[0].attrs, c.frames[0].attrs)
+    } finally { c.hook.close() }
+  }
+})
+
 test('a receipt rejected on connection close cannot ACK; unreadable state and open timeout retain compatibility', async () => {
   async function check(implementation) {
     // current() deliberately checks identity only. The ACK microtask itself

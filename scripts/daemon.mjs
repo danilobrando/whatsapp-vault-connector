@@ -1423,6 +1423,11 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
       if (sameChat.some(entry => routingDiffers(entry.attrs, attrs))) {
         record.ambiguousChats.add(chat)
         for (const entry of sameChat) record.ambiguousChats.add(entry.chat)
+      } else {
+        // Matching redeliveries use the latest unavailable marker for ACK attrs.
+        for (const entry of sameChat) {
+          entry.content = children.some(child => child?.tag === 'unavailable') ? [{ tag: 'unavailable', attrs: {} }] : undefined
+        }
       }
       return
     }
