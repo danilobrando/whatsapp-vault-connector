@@ -28,6 +28,17 @@ import fs from 'fs'
 import net from 'net'
 import path from 'path'
 import { fileURLToPath } from 'url'
+// lib/ may be missing for one cycle when an older updater copied mcp/ first;
+// the attachment tools then answer empty instead of crashing the server.
+let listAttachments = () => []
+let getAttachment = () => null
+let attachmentSupportAvailable = false
+try {
+  ;({ listAttachments, getAttachment } = await import('../lib/media-store.mjs'))
+  attachmentSupportAvailable = true
+} catch (err) {
+  if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err
+}
 
 const __dir = path.dirname(fileURLToPath(import.meta.url))
 const SCRIPTS_DIR = path.resolve(__dir, '..')
@@ -65,7 +76,9 @@ function sendToDaemon(cmd) {
     client.on('error', (err) => {
       reject(new Error(`Daemon not running (${err.code}). Run 'wa-fix.py fix' to auto-repair, or start the launchd job manually.`))
     })
-    client.setTimeout(10000, () => {
+    // Send commands own their operation timeout in the daemon (including its
+    // queue wait); keep this client open until IPC returns that result.
+    if (!['send', 'send_document'].includes(cmd.cmd)) client.setTimeout(10000, () => {
       client.destroy()
       reject(new Error('Daemon timeout'))
     })
@@ -278,11 +291,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       description: 'Check WhatsApp daemon connection status and health.',
       inputSchema: { type: 'object', properties: {} },
     },
+    { name: 'whatsapp_list_attachments', description: 'List saved WhatsApp attachments without exposing message contents or JIDs.', inputSchema: { type:'object', properties:{ chat:{type:'string'}, since:{type:'string'}, limit:{type:'number'} } } },
+    { name: 'whatsapp_get_attachment', description: 'Get the relative inbox path and metadata for a saved attachment by opaque ID.', inputSchema: { type:'object', properties:{ id:{type:'string'} }, required:['id'] } },
   ],
 }))
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params
+
+  if (name === 'whatsapp_list_attachments') {
+    if (!attachmentSupportAvailable) return { content: [{ type:'text', text:'attachment support not installed; run update' }], isError:true }
+    return { content: [{ type:'text', text: JSON.stringify(listAttachments(WA_INBOX, args || {})) }] }
+  }
+  if (name === 'whatsapp_get_attachment') {
+    if (!attachmentSupportAvailable) return { content: [{ type:'text', text:'attachment support not installed; run update' }], isError:true }
+    const item = getAttachment(WA_INBOX, args?.id)
+    return { content: [{ type:'text', text: item ? JSON.stringify(item) : 'Attachment not found.' }] }
+  }
 
   if (name === 'whatsapp_search_contacts') {
     const results = searchContacts(args.query, { kind: args.kind || 'any' })
@@ -397,7 +422,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return {
           content: [{
             type: 'text',
-            text: 'No pude enviar el mensaje por WhatsApp. Vuelve a intentarlo en un momento; si sigue fallando, System 3 revisará la conexión.',
+            text: resp.cause === 'send_unconfirmed' || resp.cause === 'send_timeout'
+              ? `Causa: send_unconfirmed (detalle: ${resp.detailCause || resp.cause}). El mensaje pudo haber salido; revisa el chat antes de volver a intentarlo.`
+              : resp.cause === 'socket_changed'
+                ? 'La conexión cambió antes de iniciar el envío; es seguro volver a intentarlo.'
+                : resp.cause === 'rate_limited'
+              ? 'No envié el mensaje: se alcanzó el límite configurado de envíos por hora.'
+              : resp.cause === 'recipient_limit'
+                ? 'No envié el mensaje: se alcanzó el límite configurado de destinatarios nuevos por hora.'
+                : 'No pude enviar el mensaje por WhatsApp. Vuelve a intentarlo en un momento; si sigue fallando, System 3 revisará la conexión.',
           }],
           isError: true,
         }
@@ -431,7 +464,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const displayName = String(resp.displayName || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120) || 'chat'
         return { content: [{ type: 'text', text: `Envié ${fileName} a ${displayName}.` }] }
       }
-      return { content: [{ type: 'text', text: resp.error || 'No pude enviar el documento por WhatsApp.' }], isError: true }
+      return { content: [{ type: 'text', text: resp.cause === 'send_unconfirmed' || resp.cause === 'send_timeout'
+        ? `Causa: send_unconfirmed (detalle: ${resp.detailCause || resp.cause}). El documento pudo haber salido; revisa el chat antes de volver a intentarlo.`
+        : resp.cause === 'socket_changed'
+          ? 'La conexión cambió antes de iniciar el envío; es seguro volver a intentarlo.'
+          : resp.error || 'No pude enviar el documento por WhatsApp.' }], isError: true }
     } catch {
       return { content: [{ type: 'text', text: `No pude enviar ${args.fileName || args.path.split(/[\\/]/).pop()} por WhatsApp. Puedes intentarlo de nuevo` }], isError: true }
     }
@@ -479,6 +516,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               `Last outbound: ${resp.lastOutboundAt || 'none'}   own echo: ${resp.lastOwnEchoAt || 'none'}`,
               `Reconnects in window: ${resp.reconnectsInWindow ?? '?'}   sends: ${resp.successfulSendsInWindow ?? '?'}`,
               `File index: ${resp.indexSize} conversations   Contacts: ${resp.contactCount}`,
+              `Attachment support: ${resp.mediaAvailable === false ? 'unavailable (run update)' : 'available'}`,
               degraded ? `\nRun: python3 wa-fix.py doctor --json` : '',
             ].filter(Boolean).join('\n'),
           }],

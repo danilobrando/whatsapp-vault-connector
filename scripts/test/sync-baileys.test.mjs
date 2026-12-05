@@ -56,14 +56,15 @@ test('sync and daemon both use the shared resolver; sync has no default factory 
   assert.doesNotMatch(sync, /import\s+makeWASocket\s*,/)
   assert.match(daemon, /await import\('@whiskeysockets\/baileys'\)/)
   assert.match(daemon, /await import\('\.\/lib\/baileys-compat\.mjs'\)/)
-  for (const file of ['send.mjs', 'download_wa_photo.mjs']) {
-    const source = fs.readFileSync(path.join(ROOT, 'scripts', file), 'utf8')
-    assert.match(source, /await import\('\.\/lib\/baileys-compat\.mjs'\)/, file)
-    assert.doesNotMatch(source, /import makeWASocket\s*,/, file)
-  }
+  const sendCli = fs.readFileSync(path.join(ROOT, 'scripts/send.mjs'), 'utf8')
+  assert.match(sendCli, /await import\('\.\/lib\/baileys-compat\.mjs'\)/, 'send.mjs')
+  assert.doesNotMatch(sendCli, /import makeWASocket\s*,/, 'send.mjs')
   const documentCli = fs.readFileSync(path.join(ROOT, 'scripts/send-document.mjs'), 'utf8')
   assert.match(documentCli, /Usa la conversación de System 3/)
   assert.doesNotMatch(documentCli, /sendToDaemon|net\.createConnection|@whiskeysockets\/baileys|baileys-compat|makeWASocket|useMultiFileAuthState/)
+  const photoCli = fs.readFileSync(path.join(ROOT, 'scripts/download_wa_photo.mjs'), 'utf8')
+  assert.match(photoCli, /Usa las herramientas MCP whatsapp_list_attachments y whatsapp_get_attachment/)
+  assert.doesNotMatch(photoCli, /@whiskeysockets\/baileys|baileys-compat|makeWASocket|useMultiFileAuthState|baileys_auth|net\.createConnection/)
 })
 
 test('manifest and lock retain the exact Baileys pin', () => {

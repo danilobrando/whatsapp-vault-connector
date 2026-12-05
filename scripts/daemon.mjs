@@ -36,6 +36,7 @@ try {
       isJidGroup: read('isJidGroup'),
       isJidStatusBroadcast: read('isJidStatusBroadcast'),
       isJidNewsletter: read('isJidNewsletter'),
+      downloadMediaMessage: read('downloadMediaMessage'),
     }
     for (const name of ['makeWASocket', 'useMultiFileAuthState', 'fetchLatestBaileysVersion', 'isJidGroup', 'isJidStatusBroadcast']) {
       if (typeof resolved[name] !== 'function') throw new Error(`Baileys ${name} export not found — incompatible version?`)
@@ -52,6 +53,7 @@ const {
   isJidGroup,
   isJidStatusBroadcast,
   isJidNewsletter,
+  downloadMediaMessage,
 } = resolveBaileys(baileys)
 import pino from 'pino'
 import crypto from 'crypto'
@@ -65,11 +67,76 @@ import { createRequire } from 'module'
 import { fileURLToPath } from 'url'
 
 const __dir = path.dirname(fileURLToPath(import.meta.url))
+// Attachment helpers live in lib/. Older clone-based updaters replace daemon.mjs
+// before they copy lib/, so the daemon must still start without it: media
+// saving then stays inert (no attachment is recognised) until lib/ arrives.
+let attachmentInfo = () => null
+let mediaCandidateType = () => null
+let realRoot = (r) => path.resolve(r)
+let recoverDailyReservations = () => {}
+let mediaAvailable = false
+let mediaMissingAnnounced = false
+let dailyReservationsRecovered = false
+async function loadMediaStore() {
+  try { ({ attachmentInfo, mediaCandidateType, realRoot, recoverDailyReservations } = await import('./lib/media-store.mjs')); mediaAvailable = true; return true }
+  catch (err) { if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err; mediaAvailable = false; return false }
+}
+try {
+  await loadMediaStore()
+} catch (err) {
+  if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err
+}
+let createHumanSender = () => ({ add() {}, clearOwnRead() {}, send: (sock, jid, content) => sock.sendMessage(jid, content) })
+let humanSenderAvailable = true
+try { ;({ createHumanSender } = await import('./lib/human-send.mjs')) }
+catch (err) { if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err; humanSenderAvailable = false }
 // Standard install path: <vault>/connectors/whatsapp/  (this file lives 2 dirs deep)
 const VAULT_ROOT = process.env.VAULT_ROOT || path.resolve(__dir, '..', '..')
 // Inbox can be overridden via env (e.g. for upgrades from legacy installs that
 // kept conversation files under ⚙️ Meta/whatsapp-inbox/).
 const WA_INBOX = process.env.WA_INBOX_PATH || path.join(VAULT_ROOT, '⚙️ Meta', 'whatsapp-inbox')
+const MEDIA_CONFIG = path.join(__dir, '.media_config.json')
+const MEDIA_MAX_BYTES = 25 * 1024 * 1024
+const MEDIA_DAILY_BYTES = 500 * 1024 * 1024
+function mediaEnabled() { try { return JSON.parse(fs.readFileSync(MEDIA_CONFIG, 'utf8')).saveMedia === true } catch { return false } }
+function mediaLimits() { try { const c=JSON.parse(fs.readFileSync(MEDIA_CONFIG,'utf8')); return { max: Number.isSafeInteger(c.mediaMaxMb)&&c.mediaMaxMb>0&&c.mediaMaxMb<=10240?c.mediaMaxMb*1048576:MEDIA_MAX_BYTES, daily: Number.isSafeInteger(c.mediaDailyMb)&&c.mediaDailyMb>0&&c.mediaDailyMb<=10240?c.mediaDailyMb*1048576:MEDIA_DAILY_BYTES } } catch { return {max:MEDIA_MAX_BYTES,daily:MEDIA_DAILY_BYTES} } }
+function mediaLogMetadata(source, kind) { return { source: String(source).slice(0,32), ...(kind ? { kind: String(kind).slice(0,16) } : {}) } }
+function mediaAuditMetadata(fields) { const keys=['type','size','chatType','chatHash','sha256','reason','errorClass']; return Object.fromEntries(keys.filter(k=>fields[k]!==undefined).map(k=>[k,fields[k]])) }
+function safePart(s) { return String(s).normalize('NFKC').replace(/[\\/:*?"<>|\x00-\x1f]/g, '-').replace(/\.\./g, '-').replace(/[^\p{L}\p{N}._ -]/gu, '-').trim().slice(0, 100) || 'unknown' }
+async function saveIncomingMedia(msg, jid, ts) {
+  let info = null
+  let auditMedia = () => {}
+  try {
+  if (!mediaEnabled()) return null
+  if (!mediaAvailable && !await loadMediaStore()) {
+    const m=msg?.message||{}, type=m.documentMessage?'document':m.imageMessage?'image':m.audioMessage?(m.audioMessage.ptt?'voice':'audio'):m.videoMessage?'video':m.stickerMessage?'sticker':'unknown'
+    const candidate=m.documentMessage||m.imageMessage||m.audioMessage||m.videoMessage||m.stickerMessage
+    const hash=crypto.createHash('sha256').update(String(jid)).digest('hex').slice(0,12)
+    const fields={type:type||'unknown',size:Number(candidate?.fileLength)||0,chatType:jid.includes('@g.us')?'group':'individual',chatHash:hash,reason:'module_missing'}
+    if(!mediaMissingAnnounced){ audit('media.unavailable',mediaAuditMetadata(fields)); mediaMissingAnnounced=true }
+    audit('media.skipped',mediaAuditMetadata(fields)); return null
+  }
+  if (!dailyReservationsRecovered) {
+    try { recoverDailyReservations(path.join(__dir,'.media_daily.json'),todayStr()); dailyReservationsRecovered=true }
+    catch (e) { audit('media.failed',{reason:'daily_recovery_failed',errorClass:e.name||'Error'}) }
+  }
+  info=attachmentInfo(msg)
+  if (!info) return null
+  const hash=crypto.createHash('sha256').update(String(jid)).digest('hex').slice(0,12)
+  auditMedia=(event, extra={})=>audit(event,mediaAuditMetadata({type:info.kind,size:info.size,chatType:jid.includes('@g.us')?'group':'individual',chatHash:hash,...extra}))
+  const limits=mediaLimits()
+  if (info.size>limits.max) { auditMedia('media.skipped',{reason:'too_large'}); return 'archivo no guardado: muy grande' }
+  const day=new Date(ts*1000).toLocaleDateString('sv-SE',{timeZone:TZ}); const today=todayStr()
+  try {
+    const root=realRoot(WA_INBOX), chatPart=safePart(getContactName(jid)), stem=safePart(path.basename(info.name||'file',info.ext))
+    const { saveStreamExclusive, downloadStreamWithSocket } = await import('./lib/media-store.mjs')
+    const saved=await saveStreamExclusive({root,parts:['adjuntos',chatPart,day],filename:stem+info.ext,source:()=>downloadStreamWithSocket(msg,{downloadMediaMessage,sock,logger}),maxBytes:limits.max,reserveBytes:info.size||limits.max,dailyFile:path.join(__dir,'.media_daily.json'),day:today,dailyMax:limits.daily})
+    if(saved.skipped){auditMedia('media.skipped',{reason:saved.skipped});return 'archivo no guardado: muy grande'}
+    auditMedia('media.saved',{size:saved.bytes,sha256:saved.sha256})
+    return `[${info.kind}: ${path.relative(root,saved.path)}]`
+  } catch(e) { try{auditMedia('media.failed',{reason:'io_error',errorClass:/^[A-Za-z0-9_.-]{1,64}$/.test(e?.name||'')?e.name:'Error'})}catch{}; return false }
+  } catch(e) { try { if(info) auditMedia('media.failed',{reason:'preparation_error',errorClass:/^[A-Za-z0-9_.-]{1,64}$/.test(e?.name||'')?e.name:'Error'}) } catch {}; return false }
+}
 // Optional suffix appended to conversation filenames, e.g. " (WhatsApp)".
 // Empty by default so existing installs are untouched. Set it in the daemon
 // plist to disambiguate WhatsApp files from other notes in a shared vault.
@@ -91,6 +158,7 @@ const LOCK_FILE = path.join(__dir, '.daemon.lock')
 // process on the machine can reach a socket there. A private run directory
 // under the connector is the containment boundary.
 const AUDIT_FILE = path.join(__dir, 'audit.jsonl')
+const SEND_LIMIT_FILE = path.join(__dir, '.send_limits.json')
 // Audit retention. The trail is append-only and grows one line per send, so it
 // needs a policy or it becomes an unbounded file of send metadata that nobody
 // ever prunes — which is a privacy problem, not just a disk one.
@@ -125,6 +193,16 @@ function cleanupOrphanDocumentTemps() {
   } catch (err) {
     if (err?.code !== 'ENOENT') logger.warn({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Failed to scan document temps')
   }
+}
+
+function cleanupOrphanMediaTemps() {
+  try {
+    const root=realRoot(WA_INBOX), base=path.join(root,'adjuntos')
+    const walk=(dir,depth=0)=>{ if(depth>2)return; const st=fs.lstatSync(dir); if(!st.isDirectory()||st.isSymbolicLink()||(dir!==root&&!fs.realpathSync(dir).startsWith(root+path.sep)))return
+      for(const name of fs.readdirSync(dir)){const full=path.join(dir,name);try{const child=fs.lstatSync(full);if(child.isDirectory()&&!child.isSymbolicLink())walk(full,depth+1);else if(child.isFile()&&/^\.media-[a-f0-9-]+\.tmp$/.test(name)){try{fs.rmSync(full,{force:true})}catch(err){logger.warn({errorClass:err?.name||'Error'},'Failed to clean media temp')}}}catch{}}
+    }
+    walk(base)
+  } catch(err) { if(err?.code!=='ENOENT')logger.warn({errorClass:err?.name||'Error'},'Failed to scan media temps') }
 }
 
 function loadedBaileysVersion() {
@@ -332,6 +410,43 @@ function audit(event, fields) {
     fs.appendFileSync(AUDIT_FILE, line, { mode: 0o600 })
   } catch { /* auditing must never break the send path */ }
 }
+if (!mediaAvailable && !mediaMissingAnnounced) {
+  audit('media.unavailable', { reason: 'module_missing' })
+  mediaMissingAnnounced = true
+}
+if (!humanSenderAvailable) audit('human-send.unavailable', { reason: 'module_missing' })
+
+function outboundOptions() {
+  try { const c = JSON.parse(fs.readFileSync(MEDIA_CONFIG, 'utf8')); return { readBeforeReply: c.readBeforeReply !== false, humanSend: c.humanSend !== false } }
+  catch { return { readBeforeReply: true, humanSend: true } }
+}
+const humanSender = createHumanSender({ audit })
+
+function takeSendSlot(jid) {
+  let config = {}
+  try { config = JSON.parse(fs.readFileSync(MEDIA_CONFIG, 'utf8')) } catch {}
+  const max = Number.isSafeInteger(config.maxPerHour) && config.maxPerHour > 0 ? config.maxPerHour : 0
+  const maxNew = Number.isSafeInteger(config.maxNewRecipientsPerHour) && config.maxNewRecipientsPerHour > 0 ? config.maxNewRecipientsPerHour : 0
+  let state = { sends: [], newRecipients: [] }
+  try { state = JSON.parse(fs.readFileSync(SEND_LIMIT_FILE, 'utf8')) } catch {}
+  const cutoff = Date.now() - 3600000
+  state.sends = (Array.isArray(state.sends) ? state.sends : []).filter(ts => Number.isFinite(ts) && ts > cutoff)
+  state.newRecipients = (Array.isArray(state.newRecipients) ? state.newRecipients : []).filter(x => Number.isFinite(x.ts) && x.ts > cutoff)
+  const fresh = !jidToFile.has(jid)
+  const hash = crypto.createHash('sha256').update(jid).digest('hex')
+  if (max && state.sends.length >= max) return 'rate_limited'
+  if (fresh && maxNew && !state.newRecipients.some(x => x.hash === hash) && state.newRecipients.length >= maxNew) return 'recipient_limit'
+  const now = Date.now()
+  state.sends.push(now)
+  if (fresh && !state.newRecipients.some(x => x.hash === hash)) state.newRecipients.push({ ts: now, hash })
+  try {
+    const tmp = SEND_LIMIT_FILE + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 })
+    fs.renameSync(tmp, SEND_LIMIT_FILE)
+    fs.chmodSync(SEND_LIMIT_FILE, 0o600)
+  } catch {}
+  return null
+}
 
 function bodyDigest(text) {
   try {
@@ -419,6 +534,7 @@ function inboundHealth() {
     ? Math.max(0, (Date.now() - new Date(quietOrigin).getTime()) / 3600000)
     : null
   return {
+    mediaAvailable,
     lastInboundRealAt,
     quietForHours,
     inboundQuiet: quietForHours !== null && quietForHours >= 18,
@@ -1237,6 +1353,7 @@ function startIPC() {
   fs.mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 })
   try { fs.chmodSync(RUN_DIR, 0o700) } catch {}
   cleanupOrphanDocumentTemps()
+  cleanupOrphanMediaTemps()
   try { fs.unlinkSync(SOCKET_PATH) } catch {}
   // Remove any socket left behind at the old world-reachable location so no
   // client keeps talking to a stale endpoint.
@@ -1349,8 +1466,15 @@ async function handleIPCCommand(raw, conn) {
       return
     }
     const { resolved } = guarded
+    const limitCause = takeSendSlot(resolved.jid)
+    if (limitCause) {
+      audit('send.limited', { cause: limitCause, chatType: resolved.kind === 'group' ? 'group' : 'individual', chatHash: crypto.createHash('sha256').update(resolved.jid).digest('hex').slice(0, 12) })
+      conn.write(JSON.stringify({ ok: false, cause: limitCause, error: limitCause === 'recipient_limit' ? 'Se alcanzó el límite de destinatarios nuevos por hora.' : 'Se alcanzó el límite de envíos por hora.' }) + '\n')
+      return
+    }
     try {
-      const sentMsg = await sock.sendMessage(resolved.jid, { text: cmd.text })
+      const sendOpts = outboundOptions()
+      const sentMsg = await humanSender.send(sock, resolved.jid, { text: cmd.text }, { human: sendOpts.humanSend, readBeforeReply: sendOpts.readBeforeReply })
       // Re-evaluate state after a send. A successful outbound send does NOT
       // prove reception works; only a real inbound speaks to reception.
       recentSuccessfulSends.push(Date.now())
@@ -1381,6 +1505,7 @@ async function handleIPCCommand(raw, conn) {
       }
       conn.write(JSON.stringify({ ok: true, jid: resolved.jid, displayName: resolved.displayName, kind: resolved.kind, msgId: sentMsg?.key?.id }) + '\n')
     } catch (err) {
+      if (err?.cause === 'send_timeout' || (err?.cause === 'send_unconfirmed' && err.detailCause === 'send_timeout')) audit('send.timeout', { cause: 'send_timeout' })
       const rawName = typeof err?.name === 'string' ? err.name : 'Error'
       const errorClass = /^[A-Za-z0-9_.-]{1,64}$/.test(rawName) ? rawName : 'Error'
       const boomCode = err?.output?.statusCode
@@ -1390,8 +1515,13 @@ async function handleIPCCommand(raw, conn) {
       })
       conn.write(JSON.stringify({
         ok: false,
-        error: 'No pude enviar el mensaje por WhatsApp. Vuelve a intentarlo en un momento; si sigue fallando, System 3 revisará la conexión.',
-        cause: 'send',
+        error: err?.cause === 'send_unconfirmed'
+          ? `Causa: send_unconfirmed (detalle: ${err.detailCause || 'unknown'}). El mensaje pudo haber salido; revisa el chat antes de volver a intentarlo.`
+          : err?.cause === 'socket_changed'
+            ? 'La conexión cambió antes de iniciar el envío; es seguro volver a intentarlo.'
+            : 'No pude enviar el mensaje por WhatsApp. Vuelve a intentarlo en un momento; si sigue fallando, System 3 revisará la conexión.',
+        cause: err?.cause === 'send_unconfirmed' ? 'send_unconfirmed' : err?.cause === 'send_timeout' ? 'send_timeout' : err?.cause === 'socket_changed' ? 'socket_changed' : 'send',
+        ...(err?.cause === 'send_unconfirmed' ? { detailCause: err.detailCause } : {}),
         errorClass,
       }) + '\n')
     }
@@ -1464,7 +1594,14 @@ async function handleIPCCommand(raw, conn) {
       fs.unlinkSync(fileResult.tempPath)
       documentStream = fs.createReadStream(null, { fd: fileResult.tempHandle.fd, start: 0, autoClose: false })
       const payload = { document: { stream: documentStream }, fileName, mimetype: base.mimetype, ...(typeof cmd.caption === 'string' && cmd.caption ? { caption: cmd.caption } : {}) }
-      const sentMsg = await sock.sendMessage(guarded.resolved.jid, payload)
+      const limitCause = takeSendSlot(guarded.resolved.jid)
+      if (limitCause) {
+        audit('document.limited', { cause: limitCause, chatType: guarded.resolved.kind === 'group' ? 'group' : 'individual', chatHash: base.jidHash })
+        replyError(limitCause, limitCause === 'recipient_limit' ? 'Se alcanzó el límite de destinatarios nuevos por hora.' : 'Se alcanzó el límite de envíos por hora.')
+        return
+      }
+      const sendOpts = outboundOptions()
+      const sentMsg = await humanSender.send(sock, guarded.resolved.jid, payload, { human: sendOpts.humanSend, readBeforeReply: sendOpts.readBeforeReply, document: true })
       recentSuccessfulSends.push(Date.now())
       _recomputeDaemonState('send.success')
       if (sentMsg?.key?.id && sentMsg.message) { rememberMessage(sentMsg.key, sentMsg.message); saveMessageStore() }
@@ -1479,6 +1616,18 @@ async function handleIPCCommand(raw, conn) {
     } catch (err) {
       base.result = 'failed'
       base.errorClass = typeof err?.name === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(err.name) ? err.name : 'Error'
+      if (err?.cause === 'send_timeout' || err?.cause === 'socket_changed' || err?.cause === 'send_unconfirmed') {
+        const cause = err.cause
+        const detailCause = cause === 'send_unconfirmed' ? err.detailCause : undefined
+        if (detailCause === 'send_timeout' || cause === 'send_timeout') audit('document.send_timeout', { cause: detailCause || cause, chatType: base.kind === 'group' ? 'group' : 'individual', chatHash: base.jidHash })
+        base.result = cause
+        audit('document.attempt', base)
+        conn.write(JSON.stringify({ ok: false, error: cause === 'send_unconfirmed'
+          ? `Causa: send_unconfirmed (detalle: ${detailCause || 'unknown'}). El documento pudo haber salido; revisa el chat antes de volver a intentarlo.`
+          : 'La conexión cambió antes de iniciar el envío; es seguro volver a intentarlo.', cause,
+        ...(detailCause ? { detailCause } : {}) }) + '\n')
+        return
+      }
       audit('document.attempt', base)
       conn.write(JSON.stringify({ ok: false, error: 'No pude enviar el documento por WhatsApp. Puedes intentarlo de nuevo', cause: 'send_failed' }) + '\n')
     }
@@ -2101,6 +2250,7 @@ async function _connect() {
       return undefined
     },
   })
+  humanSender.socketChanged?.(sock)
   offlineGuard = protectOfflineBuffer(sock, { log: (fields, message) => logger.info(fields, message) })
   observedAckSocket = sock
   undecryptableAckGuard?.setSocket(sock)
@@ -2140,6 +2290,8 @@ async function _connect() {
   // "recovered N messages after reconnect" metric).
   function processMessages(messages, source) {
     let appended = 0
+    const pendingMedia = []
+    const coordinator = processMessages.coordinator || (processMessages.coordinator = (() => { const ids=new Set(),queues=new Map(); return {reserve(jid,id){const key=`${jid}\0${id}`;if(ids.has(key))return false;ids.add(key);return true},release(jid,id){ids.delete(`${jid}\0${id}`)},hasPending(jid){return queues.has(jid)},enqueue(jid,work){const before=queues.get(jid)||Promise.resolve(),next=before.then(work),tail=next.catch(()=>{});queues.set(jid,tail);const clear=()=>{if(queues.get(jid)===tail)queues.delete(jid)};tail.then(clear,clear);return next}} })())
     for (const msg of messages || []) {
       rememberMessage(msg.key, msg.message)
 
@@ -2158,17 +2310,29 @@ async function _connect() {
       if (msg.messageStubType === 2) {
         pushDecryptFail(jid, msg.messageStubParameters?.[0] ?? 'unknown')
       }
+      humanSender.add(msg)
 
-      const text = extractText(msg)
+      let text
+      try { text = extractText(msg) } catch {
+        const media = msg?.message || {}
+        if (media.documentMessage) text = `[Document: ${safePart(media.documentMessage.fileName || 'file')}]`
+        else if (media.imageMessage) text = '[Image]'
+        else if (media.audioMessage?.ptt) text = '[Voice note]'
+        else continue
+      }
       if (!text) continue
 
       const isGroup = isJidGroup(jid) || jid.includes('@broadcast')
       const senderName = getSenderName(msg, isGroup)
       const ts = Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000)
+      let mediaKind = null
+      const mediaCandidate = Boolean(msg?.message?.documentMessage || msg?.message?.imageMessage || msg?.message?.audioMessage || msg?.message?.videoMessage || msg?.message?.stickerMessage)
 
-      try {
+      const append = (messageText) => {
+        if (messageText) text = messageText
         appendMessage(jid, senderName, text, ts)
         markProcessed(jid, msgId)
+        coordinator.release(jid, msgId)
         // Which lane does this belong to? A message counts as real inbound only
         // if it fails all three ownership tests. Getting this wrong is exactly
         // how the old signal stayed green through a 28-day outage: this vault
@@ -2188,21 +2352,57 @@ async function _connect() {
         }
         appended++
 
-        logger.info({
-          jid: jid.split('@')[0],
-          from: senderName,
-          source,
-          preview: text.slice(0, 50),
-        }, 'Message appended')
+        if (!mediaCandidate) logger.info({ jid: jid.split('@')[0], from: senderName, source, preview: text.slice(0, 50) }, 'Message appended')
+        else logger.info(mediaLogMetadata(source, mediaKind || 'unknown'), 'Media message appended')
+      }
+      try {
+        const info = attachmentInfo(msg)
+        mediaKind = info?.kind || null
+        if (info && !mediaEnabled()) {
+          try { audit('media.skipped', mediaAuditMetadata({ type: info.kind, size: info.size, chatType: jid.includes('@g.us') ? 'group' : 'individual', chatHash: crypto.createHash('sha256').update(String(jid)).digest('hex').slice(0,12), reason: 'disabled' })) }
+          catch (err) { logger.warn({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Media audit failed') }
+          append()
+          continue
+        }
+        if (!info) {
+          if (mediaCandidate && mediaEnabled() && !mediaAvailable) {
+            if (!coordinator.reserve(jid,msgId)) continue
+          pendingMedia.push(coordinator.enqueue(jid, async () => { try { if (isProcessed(jid,msgId)) { coordinator.release(jid,msgId); return }; const saved = await saveIncomingMedia(msg,jid,ts); if (saved === false) { coordinator.release(jid,msgId); return }; append(saved || undefined) } catch (err) { coordinator.release(jid,msgId); logger.error({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Failed to process queued media message') } }))
+            continue
+          }
+          if (mediaCandidate && mediaEnabled()) {
+            const candidate=msg?.message?.documentMessage||msg?.message?.imageMessage||msg?.message?.audioMessage||msg?.message?.videoMessage||msg?.message?.stickerMessage
+            try { audit('media.skipped', mediaAuditMetadata({ type: mediaCandidateType(msg?.message), size:Number(candidate?.fileLength)||0, chatType: jid.includes('@g.us') ? 'group' : 'individual', chatHash: crypto.createHash('sha256').update(String(jid)).digest('hex').slice(0,12), reason: 'unsupported' })) }
+            catch (err) { logger.warn({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Media audit failed') }
+          }
+          if (mediaEnabled() && coordinator.hasPending(jid)) {
+            if (!coordinator.reserve(jid,msgId)) continue
+            pendingMedia.push(coordinator.enqueue(jid, () => {
+              if (isProcessed(jid, msgId)) { coordinator.release(jid,msgId); return }
+              append()
+            }).catch(err => { coordinator.release(jid,msgId); logger.error({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Failed to append queued message') }))
+          } else append()
+          continue
+        }
+        if (!coordinator.reserve(jid,msgId)) continue
+        const task = coordinator.enqueue(jid, () => isProcessed(jid, msgId) ? false : saveIncomingMedia(msg, jid, ts)).then(result => {
+          if (result === false) { coordinator.release(jid, msgId); return }
+          append(result || undefined)
+        }).catch((err) => {
+          coordinator.release(jid, msgId)
+          logger.error({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Failed to append media message')
+        })
+        pendingMedia.push(task)
       } catch (err) {
-        logger.error({ err, jid, msgId, source }, 'Failed to append message')
+        append()
+        logger.error({ errorClass: /^[A-Za-z0-9_.-]{1,64}$/.test(err?.name || '') ? err.name : 'Error' }, 'Failed to prepare media message')
       }
     }
-    return appended
+    return pendingMedia.length ? Promise.all(pendingMedia).then(() => appended) : appended
   }
 
-  sock.ev.on('messages.upsert', ({ messages, type }) => {
-    try { processMessages(messages, `upsert:${type}`) } catch (err) { logger.error({ err }, 'Could not process upsert batch') }
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    try { await processMessages(messages, `upsert:${type}`) } catch (err) { logger.error({ errorClass: err?.name || 'Error' }, 'Could not process upsert batch') }
     lastOfflineProgressAt = new Date().toISOString()
     try { saveState() } catch (err) { logger.error({ err }, 'Could not save daemon state after upsert') }
     // Persist messageStore at the end of every inbound batch (instead of
@@ -2214,6 +2414,15 @@ async function _connect() {
     try { saveMessageStore() } catch (err) { logger.error({ err }, 'Could not save message store after upsert') }
   })
 
+  // Receipts and message updates from our companion phone mean those inbound
+  // messages have already been read; never send a redundant read receipt.
+  sock.ev.on('message-receipt.update', updates => {
+    for (const update of updates || []) if (!update?.key?.fromMe && update?.receipt?.readTimestamp) humanSender.clearOwnRead(update.key?.remoteJid, update?.receipt?.messageIDs || update?.receipt?.messageIds || update?.key?.id)
+  })
+  sock.ev.on('messages.update', updates => {
+    for (const update of updates || []) if (!update?.key?.fromMe && update?.update?.status >= 4) humanSender.clearOwnRead(update.key?.remoteJid, update?.key?.id)
+  })
+
   // CRITICAL: After every reconnect, WhatsApp re-delivers any messages we
   // missed during the gap via messaging-history.set. Before this handler
   // existed, those messages were dropped on the floor — that's how Alejandra
@@ -2222,10 +2431,10 @@ async function _connect() {
   //
   // syncType values: 0=FULL, 1=ON_DEMAND, 2=RECENT, 3=PUSH_NAME, 4=NON_BLOCKING_DATA.
   // We process all of them — the dedup map filters duplicates.
-  sock.ev.on('messaging-history.set', ({ messages, syncType, isLatest, progress }) => {
+  sock.ev.on('messaging-history.set', async ({ messages, syncType, isLatest, progress }) => {
     if (!messages || messages.length === 0) return
     let recovered = 0
-    try { recovered = processMessages(messages, `history:${syncType}`) } catch (err) { logger.error({ err }, 'Could not process history batch') }
+    try { recovered = await processMessages(messages, `history:${syncType}`) } catch (err) { logger.error({ errorClass: err?.name || 'Error' }, 'Could not process history batch') }
     lastOfflineProgressAt = new Date().toISOString()
     logger.info({
       received: messages.length,
@@ -2257,6 +2466,7 @@ async function _connect() {
       thisGuard.close()
       thisAckGuard?.close()
       connected = false
+      humanSender.socketClosed?.(observedSock)
       recentReconnects.push(Date.now())
       _recomputeDaemonState('connection.close')
       const code = lastDisconnect?.error?.output?.statusCode

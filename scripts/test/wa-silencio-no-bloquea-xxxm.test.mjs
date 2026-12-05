@@ -78,9 +78,10 @@ async function loadDaemonHarness() {
   const install = path.join(dir, 'scripts')
   fs.mkdirSync(path.join(install, 'lib'), { recursive: true })
   fs.mkdirSync(path.join(install, 'logs'), { recursive: true })
+  fs.writeFileSync(path.join(install, '.media_config.json'), JSON.stringify({ humanSend: false, readBeforeReply: false }), { mode: 0o600 })
   fs.mkdirSync(path.join(install, 'baileys_auth'), { recursive: true })
   fs.mkdirSync(path.join(dir, 'inbox'), { recursive: true })
-  for (const name of ['atomic-auth-state.mjs', 'lib/baileys-compat.mjs', 'lib/auth-version-backup.mjs']) {
+  for (const name of ['atomic-auth-state.mjs', 'lib/baileys-compat.mjs', 'lib/auth-version-backup.mjs', 'lib/human-send.mjs']) {
     fs.copyFileSync(path.join(scripts, name), path.join(install, name))
   }
 
@@ -96,7 +97,7 @@ export function __testState({
   connected: isConnected = true, state = 'STARTING', lastInbound = null,
   observedSince = null, startedAgeMs = 0, failures = 0, failureAgeMs = 0,
   graceFailures = 0, reconnects = 0, recompute = true, failedSends = 0,
-  failedGroupReads = 0,
+  failedGroupReads = 0, sendError = null, socketChangedBeforeSend = false,
 } = {}) {
   const now = Date.now()
   connected = isConnected
@@ -115,6 +116,7 @@ export function __testState({
   __testGroupReadCount = 0
   sock = { async sendMessage() {
     __testSendCount++
+    if (sendError) throw sendError
     if (__testSendCount <= failedSends) {
       const err = new Error('Baileys rejected 12025550123@s.whatsapp.net phone=12025550123 body=PRIVATE_BODY_FRAGMENT')
       err.name = 'BoomFixtureError'
@@ -131,6 +133,8 @@ export function __testState({
     }
     return {}
   } }
+  humanSender.socketChanged?.(sock)
+  if (socketChangedBeforeSend) humanSender.socketChanged?.({})
   appendMessage = () => {}
   saveState = () => {}
   saveMessageStore = () => {}
@@ -233,6 +237,35 @@ print(json.dumps({'quiet': quiet, 'young': young, 'oldInbound': old_inbound,
   assert.equal(run.status, 0, `wa-fix focused assertions failed: ${run.stderr || run.stdout}`)
   return JSON.parse(run.stdout)
 }
+
+test('IPC y MCP separan envío sin confirmar de cambio previo al envío', async () => {
+  const { daemon, dir } = await loadDaemonHarness()
+  try {
+    const uncertain = new Error('socket changed after call')
+    uncertain.cause = 'send_unconfirmed'
+    uncertain.detailCause = 'socket_changed'
+    daemon.__testState({ sendError: uncertain })
+    const ipcUncertain = await daemon.__testCommand()
+    assert.equal(ipcUncertain.cause, 'send_unconfirmed')
+    assert.equal(ipcUncertain.detailCause, 'socket_changed')
+    assert.match(ipcUncertain.error, /pudo haber salido; revisa el chat antes de volver a intentarlo/)
+    assert.doesNotMatch(ipcUncertain.error, /inténtalo de nuevo/i)
+
+    const mcpSend = buildMcpBlock(fs.readFileSync(mcpSourcePath, 'utf8'),
+      "  if (name === 'whatsapp_send') {", "\n  if (name === 'whatsapp_daemon_status') {")
+    const contact = () => ({ jid: '10001@s.whatsapp.net', kind: 'individual', displayName: 'Fixture' })
+    const mcpUncertain = await mcpSend('whatsapp_send', { to: 'Fixture', message: 'hello' }, contact, async () => ipcUncertain)
+    assert.match(mcpUncertain.content[0].text, /send_unconfirmed.*detalle: socket_changed.*revisa el chat antes de volver a intentarlo/)
+    assert.doesNotMatch(mcpUncertain.content[0].text, /inténtalo de nuevo/i)
+
+    daemon.__testState({ socketChangedBeforeSend: true })
+    const ipcSafe = await daemon.__testCommand()
+    assert.equal(ipcSafe.cause, 'socket_changed')
+    assert.match(ipcSafe.error, /antes de iniciar el envío; es seguro volver a intentarlo/)
+    const mcpSafe = await mcpSend('whatsapp_send', { to: 'Fixture', message: 'hello' }, contact, async () => ipcSafe)
+    assert.match(mcpSafe.content[0].text, /antes de iniciar el envío; es seguro volver a intentarlo/)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
 
 test('ac001 silencio desde 18h avisa sin bloquear, incluso antes del primer entrante', async () => {
   const { daemon, dir } = await loadDaemonHarness()
@@ -353,6 +386,7 @@ test('ac003 entrante real recalcula en upsert e historial; pulso y guard liberan
       seen: new Set(), inboundRing: [], decryptFailRing: failures,
       ownJidBare: 'me', SENDER_NAME: 'Me', connected: true, daemonState: 'DRIFT_DETECTED',
       rememberMessage() {},
+      humanSender: { add() {} },
       isJidStatusBroadcast: () => false, isJidNewsletter: () => false,
       isJidGroup: () => false, getSenderName: () => 'Peer', jidBare: jid => jid.split('@')[0],
       isProcessed(jid, id) { return this.seen.has(`${jid}:${id}`) },

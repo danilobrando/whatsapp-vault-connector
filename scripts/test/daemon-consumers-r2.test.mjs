@@ -75,7 +75,8 @@ test('daemon consumers persist 201 IDs once, two reconnects, closing work and SI
   fs.mkdirSync(path.join(install, 'lib'), { recursive: true })
   fs.mkdirSync(path.join(install, 'logs'), { recursive: true })
   fs.mkdirSync(path.join(install, 'baileys_auth'), { recursive: true })
-  for (const name of ['daemon.mjs', 'atomic-auth-state.mjs', 'lib/baileys-compat.mjs', 'lib/auth-version-backup.mjs']) {
+  fs.writeFileSync(path.join(install, '.media_config.json'), JSON.stringify({ humanSend: false, readBeforeReply: false }), { mode: 0o600 })
+  for (const name of ['daemon.mjs', 'atomic-auth-state.mjs', 'lib/baileys-compat.mjs', 'lib/auth-version-backup.mjs', 'lib/human-send.mjs']) {
     if (name !== 'daemon.mjs') fs.copyFileSync(path.join(scripts, name), path.join(install, name))
   }
   let daemonSource = fs.readFileSync(path.join(scripts, 'daemon.mjs'), 'utf8')

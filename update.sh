@@ -1054,6 +1054,10 @@ for file in daemon.mjs sync.mjs send.mjs send-document.mjs download_wa_photo.mjs
 done
 mkdir -p "$TXN_DIR/payload/lib" "$TXN_DIR/payload/mcp" "$TXN_DIR/payload/templates"
 cp "$SOURCE_SCRIPTS/lib/baileys-compat.mjs" "$SOURCE_SCRIPTS/lib/auth-version-backup.mjs" "$TXN_DIR/payload/lib/"
+# Optional module (3.1.3+): attachment saving. Older sources do not have it;
+# the daemon then keeps media saving inert instead of failing to start.
+if [ -f "$SOURCE_SCRIPTS/lib/media-store.mjs" ]; then cp "$SOURCE_SCRIPTS/lib/media-store.mjs" "$TXN_DIR/payload/lib/"; fi
+if [ -f "$SOURCE_SCRIPTS/lib/human-send.mjs" ]; then cp "$SOURCE_SCRIPTS/lib/human-send.mjs" "$TXN_DIR/payload/lib/"; fi
 cp "$SOURCE_SCRIPTS/mcp/mcp-server.mjs" "$TXN_DIR/payload/mcp/mcp-server.mjs"
 cp "$MAIN_STAGE/package.json" "$MAIN_STAGE/package-lock.json" "$TXN_DIR/payload/"
 cp "$MCP_STAGE/package.json" "$MCP_STAGE/package-lock.json" "$TXN_DIR/payload/mcp/"
@@ -1067,7 +1071,7 @@ PATHS=(
   "$SCRIPTS_DIR/send-document.mjs" "$SCRIPTS_DIR/download_wa_photo.mjs"
   "$SCRIPTS_DIR/atomic-auth-state.mjs" "$SCRIPTS_DIR/wa-fix.py"
   "$SCRIPTS_DIR/wa-watchdog.sh" "$SCRIPTS_DIR/run-daemon.sh"
-  "$SCRIPTS_DIR/lib/baileys-compat.mjs" "$SCRIPTS_DIR/lib/auth-version-backup.mjs" "$SCRIPTS_DIR/mcp/mcp-server.mjs"
+  "$SCRIPTS_DIR/lib/baileys-compat.mjs" "$SCRIPTS_DIR/lib/auth-version-backup.mjs" "$SCRIPTS_DIR/lib/media-store.mjs" "$SCRIPTS_DIR/lib/human-send.mjs" "$SCRIPTS_DIR/mcp/mcp-server.mjs"
   "$SCRIPTS_DIR/package.json" "$SCRIPTS_DIR/package-lock.json"
   "$SCRIPTS_DIR/mcp/package.json" "$SCRIPTS_DIR/mcp/package-lock.json"
   "$SCRIPTS_DIR/templates" "$SCRIPTS_DIR/README.md" "$SCRIPTS_DIR/update.sh"
@@ -1174,6 +1178,8 @@ done
 mkdir -p "$SCRIPTS_DIR/lib" "$SCRIPTS_DIR/mcp"
 atomic_copy "$TXN_DIR/payload/lib/baileys-compat.mjs" "$SCRIPTS_DIR/lib/baileys-compat.mjs"
 atomic_copy "$TXN_DIR/payload/lib/auth-version-backup.mjs" "$SCRIPTS_DIR/lib/auth-version-backup.mjs"
+if [ -f "$TXN_DIR/payload/lib/media-store.mjs" ]; then atomic_copy "$TXN_DIR/payload/lib/media-store.mjs" "$SCRIPTS_DIR/lib/media-store.mjs"; fi
+if [ -f "$TXN_DIR/payload/lib/human-send.mjs" ]; then atomic_copy "$TXN_DIR/payload/lib/human-send.mjs" "$SCRIPTS_DIR/lib/human-send.mjs"; fi
 atomic_copy "$TXN_DIR/payload/mcp/mcp-server.mjs" "$SCRIPTS_DIR/mcp/mcp-server.mjs"
 for file in package.json package-lock.json; do atomic_copy "$TXN_DIR/payload/$file" "$SCRIPTS_DIR/$file"; done
 for file in package.json package-lock.json; do atomic_copy "$TXN_DIR/payload/mcp/$file" "$SCRIPTS_DIR/mcp/$file"; done

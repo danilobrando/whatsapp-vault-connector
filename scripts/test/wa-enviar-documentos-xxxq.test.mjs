@@ -37,7 +37,8 @@ async function loadDaemonHarness({ allowedDirs = '', maxBytes = undefined, prote
   fs.mkdirSync(path.join(scriptsDir, 'baileys_auth'), { recursive: true })
   fs.mkdirSync(path.join(vault, 'docs'), { recursive: true })
   fs.mkdirSync(inbox, { recursive: true })
-  for (const name of ['atomic-auth-state.mjs', 'lib/baileys-compat.mjs', 'lib/auth-version-backup.mjs']) {
+  fs.writeFileSync(path.join(scriptsDir, '.media_config.json'), JSON.stringify({ humanSend: false, readBeforeReply: false }), { mode: 0o600 })
+  for (const name of ['atomic-auth-state.mjs', 'lib/baileys-compat.mjs', 'lib/auth-version-backup.mjs', 'lib/human-send.mjs']) {
     fs.copyFileSync(path.join(SCRIPTS, name), path.join(scriptsDir, name))
   }
 
@@ -59,7 +60,7 @@ let __testCalls = []
 let __testAppends = []
 let __testSendError = null
 let __testLogRows = []
-export function __testState({ connected: isConnected = true, drift = false, decryptFailures = false, sendError = null, appendError = null } = {}) {
+export function __testState({ connected: isConnected = true, drift = false, decryptFailures = false, sendError = null, appendError = null, socketChangedBeforeSend = false } = {}) {
   connected = isConnected
   daemonState = isConnected ? 'CONNECTED' : 'RECONNECTING'
   decryptFailRing.splice(0, decryptFailRing.length,
@@ -75,6 +76,8 @@ export function __testState({ connected: isConnected = true, drift = false, decr
     if (__testSendError) throw __testSendError
     return { key: { id: 'fixture-msg-id' }, message: { documentMessage: {} } }
   } }
+  humanSender.socketChanged?.(sock)
+  if (socketChangedBeforeSend) humanSender.socketChanged?.({})
   appendMessage = (...args) => { if (appendError) throw appendError; __testAppends.push(args) }
   saveState = () => {}
   saveMessageStore = () => {}
@@ -150,6 +153,37 @@ function command(file, extra = {}) {
 
 
 function put(f, name, data = '%PDF-1.7') { const file = path.join(f.vault, 'docs', name); fs.writeFileSync(file, data); return file }
+
+test('IPC y MCP de documentos advierten el envío ambiguo y autorizan el reintento seguro', async () => {
+  const f = await loadDaemonHarness()
+  try {
+    const file = put(f, 'ambiguous.pdf')
+    const uncertain = new Error('socket changed after call')
+    uncertain.cause = 'send_unconfirmed'
+    uncertain.detailCause = 'send_timeout'
+    f.daemon.__testState({ sendError: uncertain })
+    const response = await f.daemon.__testCommand(command(file))
+    assert.equal(response.cause, 'send_unconfirmed')
+    assert.equal(response.detailCause, 'send_timeout')
+    assert.match(response.error, /pudo haber salido; revisa el chat antes de volver a intentarlo/)
+    assert.doesNotMatch(response.error, /inténtalo de nuevo/i)
+
+    const mcp = fs.readFileSync(path.join(SCRIPTS, 'mcp', 'mcp-server.mjs'), 'utf8')
+    const marker = "  if (name === 'whatsapp_send_document') {"
+    const endMarker = "\n  if (name === 'whatsapp_daemon_status') {"
+    const start = mcp.indexOf(marker), end = mcp.indexOf(endMarker, start)
+    assert.ok(start >= 0 && end > start, 'MCP document handler target changed')
+    const call = new Function('name', 'args', 'resolveContact', 'sendToDaemon', 'path', `return (async () => { ${mcp.slice(start, end)}\n})()`)
+    const contact = () => ({ jid: '5550100@s.whatsapp.net', kind: 'individual', displayName: 'Fixture' })
+    const uncertainMcp = await call('whatsapp_send_document', { to: 'Fixture', path: file }, contact, async () => response, path)
+    assert.match(uncertainMcp.content[0].text, /send_unconfirmed.*detalle: send_timeout.*revisa el chat antes de volver a intentarlo/)
+    assert.doesNotMatch(uncertainMcp.content[0].text, /inténtalo de nuevo/i)
+
+    const safeResponse = { ok: false, cause: 'socket_changed', error: 'La conexión cambió antes de iniciar el envío; es seguro volver a intentarlo.' }
+    const safeMcp = await call('whatsapp_send_document', { to: 'Fixture', path: file }, contact, async () => safeResponse, path)
+    assert.match(safeMcp.content[0].text, /antes de iniciar el envío; es seguro volver a intentarlo/)
+  } finally { fs.rmSync(f.temp, { recursive: true, force: true }) }
+})
 
 test('el IPC usa todos los causes fijados y la forma de éxito contractual', async () => {
   const f = await loadDaemonHarness()

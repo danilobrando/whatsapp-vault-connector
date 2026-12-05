@@ -330,7 +330,7 @@ test('the daemon dedup does not consume a ciphertext stub before a decryptable r
     pushDecryptFail() {}, isJidGroup: () => false,
     getSenderName: () => 'Sender', appendMessage: (_jid, _sender, text) => appended.push(text),
     ownJidBare: '', jidBare: jid => jid.split('@')[0], SENDER_NAME: 'Me',
-    inboundRing: [], logger: { info() {}, error() {} },
+    inboundRing: [], logger: { info() {}, error() {} }, humanSender: { add() {} },
   }
   const processMessages = new Function('ctx', `with(ctx) { ${extract}\n${pipeline}\nreturn processMessages }`)(ctx)
   const key = { remoteJid: 'peer@s.whatsapp.net', id: 'same-id' }

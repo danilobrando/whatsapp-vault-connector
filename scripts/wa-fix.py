@@ -1469,6 +1469,47 @@ def cmd_version(args) -> int:
     return 0
 
 
+def cmd_config(args) -> int:
+    """Persist validated media storage and size limits for the daemon."""
+    options = (args.save_media, args.media_max_mb, args.media_daily_mb, args.read_before_reply, args.human_send, args.max_per_hour, args.max_new_recipients_per_hour)
+    if all(value is None for value in options):
+        print("Indica al menos una opción de configuración.", file=sys.stderr)
+        return 2
+    target = SCRIPT_DIR / ".media_config.json"
+    try:
+        config = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+    except (OSError, ValueError):
+        config = {}
+    if args.save_media is not None:
+        config["saveMedia"] = args.save_media == "on"
+    for arg, key in ((args.read_before_reply, "readBeforeReply"), (args.human_send, "humanSend")):
+        if arg is not None:
+            config[key] = arg == "on"
+    for arg, key in ((args.media_max_mb, "mediaMaxMb"), (args.media_daily_mb, "mediaDailyMb")):
+        if arg is not None:
+            if arg <= 0 or arg > 10240:
+                print("Los límites deben ser enteros positivos, máximo 10240 MiB.", file=sys.stderr)
+                return 2
+            config[key] = arg
+    for arg, key in ((args.max_per_hour, "maxPerHour"), (args.max_new_recipients_per_hour, "maxNewRecipientsPerHour")):
+        if arg is not None:
+            if arg < 0:
+                print("Los topes deben ser cero o enteros positivos.", file=sys.stderr)
+                return 2
+            config[key] = arg
+    value = json.dumps(config, sort_keys=True) + "\n"
+    tmp = target.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(value)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, target)
+    os.chmod(target, 0o600)
+    print("Configuración guardada.")
+    return 0
+
+
 def cmd_secure_secrets(args) -> int:
     connector_dir = os.environ.get("WA_CONNECTOR_DIR")
     if not connector_dir:
@@ -1825,6 +1866,16 @@ def main() -> int:
         description="WhatsApp connector: self-healing entry point. Run this when anything is wrong.",
     )
     sub = parser.add_subparsers(dest="command")
+    p_config = sub.add_parser("config", help="Persist connector options")
+    p_config.add_argument("--save-media", choices=("on", "off"))
+    p_config.add_argument("--media-max-mb", type=int)
+    p_config.add_argument("--media-daily-mb", type=int)
+    p_config.add_argument("--read-before-reply", choices=("on", "off"))
+    p_config.add_argument("--human-send", choices=("on", "off"))
+    p_config.add_argument("--max-per-hour", type=int)
+    p_config.add_argument("--max-new-recipients-per-hour", type=int)
+    p_config.set_defaults(media_max_mb=None, media_daily_mb=None)
+    p_config.set_defaults(func=cmd_config)
     p_doc = sub.add_parser("doctor", help="Read-only diagnostic")
     p_doc.add_argument("--json", action="store_true", help="Machine-readable output with verdict + escalate")
     p_doc.set_defaults(func=cmd_doctor)

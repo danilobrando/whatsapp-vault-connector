@@ -105,7 +105,7 @@ test('invalid cap falls back to 30 seconds', () => {
 test('both copies are identical and wired: guard created, opened, closed before teardown', () => {
   assert.equal(daemonBlock, adapterBlock)
   const d = daemonSource.replace(daemonBlock, '')
-  assert.match(d, /makeWASocket\(\{[\s\S]*?\n  \}\)\n  offlineGuard = protectOfflineBuffer\(sock/)
+  assert.match(d, /makeWASocket\(\{[\s\S]*?\n  \}\)\n  humanSender\.socketChanged\?\.\(sock\)\n  offlineGuard = protectOfflineBuffer\(sock/)
   assert.match(d, /connection === 'open'\) \{\n\s+thisGuard\.open\(\)/)
   assert.match(d, /connection === 'close'\) \{\n\s+\/\/ Drain only[^\n]*\n\s+thisGuard\.close\(\)/)
   assert.match(d, /guard\?\.close\(\)[\s\S]*oldSock\.ev\.removeAllListeners\(\)/)

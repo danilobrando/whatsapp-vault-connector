@@ -407,6 +407,8 @@ for file in daemon.mjs sync.mjs send.mjs send-document.mjs download_wa_photo.mjs
 done
 mkdir -p "$SCRIPTS_DIR/lib" "$SCRIPTS_DIR/mcp"
 cp "$PKG_DIR/scripts/lib/baileys-compat.mjs" "$PKG_DIR/scripts/lib/auth-version-backup.mjs" "$SCRIPTS_DIR/lib/"
+if [ -f "$PKG_DIR/scripts/lib/media-store.mjs" ]; then cp "$PKG_DIR/scripts/lib/media-store.mjs" "$SCRIPTS_DIR/lib/"; fi
+if [ -f "$PKG_DIR/scripts/lib/human-send.mjs" ]; then cp "$PKG_DIR/scripts/lib/human-send.mjs" "$SCRIPTS_DIR/lib/"; fi
 cp "$PKG_DIR/scripts/mcp/mcp-server.mjs" "$SCRIPTS_DIR/mcp/mcp-server.mjs"
 cp "$PKG_DIR/scripts/mcp/package.json" "$PKG_DIR/scripts/mcp/package-lock.json" "$SCRIPTS_DIR/mcp/"
 mkdir -p "$SCRIPTS_DIR/templates"

@@ -5,6 +5,7 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 ## [3.1.0] — 2026-11-29
 
 ### Añadido
+- Los documentos, fotos y notas de voz de chats admitidos se pueden guardar de forma privada desde el daemon conectado y leer por MCP; el guardado queda apagado hasta activarlo explícitamente.
 - Una sola línea para macOS y Windows, ZIP reproducible para Mac y ZIP de solo lectura para Windows, y resolución compartida de las formas de exportación de Baileys 6.7/6.17.
 - Instalación opcional de MCP y actualizaciones desde una fuente registrada que conservan el estado de autenticación.
 - Actualizaciones transaccionales con rollback, guarda para bajar Baileys que deja pasar la migración prevista 6.17.x → 6.7.22+ después de respaldar la sesión, compatibilidad con actualizadores viejos de clon y paquete MCP separado.
@@ -23,6 +24,7 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · Versiona
 ## [3.1.3] — En curso
 
 ### Añadido
+- El daemon conserva en memoria los mensajes entrantes sin leer por chat y los marca leídos justo antes de responder; durante el envío el contacto puede ver «escribiendo». Ambos comportamientos se pueden apagar con `wa-fix.py config --read-before-reply off` y `--human-send off`.
 - Los documentos se envían por la sesión conectada del daemon. Los límites de carpeta, bytes y patrones de nombre son opciones configurables; las credenciales propias siguen protegidas.
 
 ### Corregido
@@ -138,6 +140,7 @@ Preparación para publicar el repositorio. Cambios de contrato, no cosméticos.
 Los 24 hallazgos restantes del panel de 5 expertos (12 P1, 12 P2).
 
 ### Seguridad
+- La validación de adjuntos rechaza enlaces existentes; un proceso del mismo usuario puede competir al reemplazar directorios porque Node no ofrece `openat`/`O_NOFOLLOW` por componente.
 - **`process.umask(0o077)`** en `daemon.mjs`. Baileys reescribe las llaves Signal
   cada pocos minutos con `writeFile` sin modo, así que nacían 0644 y un `chmod`
   reactivo no podía ganarle: el 5-sep un chmod de 145 llaves se deshizo en minutos.

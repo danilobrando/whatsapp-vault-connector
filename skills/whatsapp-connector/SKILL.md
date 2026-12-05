@@ -33,6 +33,17 @@ description: |
   session backups.
 ---
 
+## Envío conversacional
+
+Al responder a un chat con mensajes entrantes pendientes, el daemon los marca leídos antes del envío. Mientras prepara un texto o documento, el contacto puede ver la presencia «escribiendo»; los envíos quedan en cola y pueden tardar hasta unos 45 segundos más la espera de cola. `wa-fix.py config --read-before-reply off` desactiva la lectura automática; `wa-fix.py config --human-send off` desactiva la presencia y las esperas humanas.
+
+## Incoming attachments
+
+Incoming PDFs, Office documents, text/CSV files, photos and WhatsApp voice notes can be kept under the inbox and linked from their conversation. This leaves those files on this computer, including voice notes. Keep this off unless the person gives an explicit yes. After that yes, run `wa-fix.py config --save-media on`; turn it off with `off`. One option covers every supported type. Videos, forwarded audio and stickers are not saved. Files can be found with `whatsapp_list_attachments` and opened using the returned relative path and local file-reading tools.
+
+If the person asks to transcribe a saved voice note, do it then with whatever tools are already available on the computer. The connector does not install or download a transcription engine or model, and does not transcribe without a request.
+
+
 # whatsapp-connector
 
 ## Incoming decryption failures

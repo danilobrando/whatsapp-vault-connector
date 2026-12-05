@@ -1,0 +1,15 @@
+{
+  "status": "pending",
+  "cases": {
+    "document": false,
+    "photo": false,
+    "voice": false,
+    "controlWithoutActivation": false
+  },
+  "phone": {
+    "received": false,
+    "saved": false
+  },
+  "permissions0600": false,
+  "listedAndOpened": false
+}

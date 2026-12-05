@@ -26,6 +26,8 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 ## [3.1.3] — In progress
 
 ### Added
+- The daemon keeps unread inbound message keys in memory by chat and marks them read just before replying; contacts may see “typing” while a send is prepared. Disable these behaviors with `wa-fix.py config --read-before-reply off` and `--human-send off`.
+- Incoming approved-chat documents, photos, and voice notes can be privately saved by the connected daemon and read through MCP, with storage disabled until explicitly enabled.
 - Documents can be sent through the connected daemon session. Folder, byte-size, and filename-pattern limits are optional daemon settings; own authentication files remain protected.
 
 ### Fixed
@@ -82,6 +84,7 @@ cannot send. The macOS connector is unchanged in behaviour.
   `stop`; the product's launcher owns the schedule.
 
 ### Security
+- Attachment path checks reject existing symlinks; a same-user process can race directory replacement because Node lacks component-wise `openat`/`O_NOFOLLOW`.
 - **Baileys `6.17.16` → `6.7.24`.** v2.12.0 pinned `6.17.16` believing it
   carried the fix for GHSA-qvv5-jq5g-4cgg. It does not: npm still marks
   `6.17.16` as affected and the package itself is deprecated with that advisory.

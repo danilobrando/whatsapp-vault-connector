@@ -24,6 +24,17 @@ description: |
   messaging platform.
 ---
 
+## Human-style sending
+
+Before replying to a chat with pending inbound messages, the daemon marks them read. While preparing a text or document, the contact may see “typing”; sends are queued and can take up to about 45 seconds plus queue time. Disable automatic reads with `wa-fix.py config --read-before-reply off`; disable presence and human-style waits with `wa-fix.py config --human-send off`.
+
+## Incoming attachments
+
+Incoming PDFs, Office documents, text/CSV files, photos and WhatsApp voice notes can be kept under the inbox and linked from their conversation. This leaves those files on this computer, including voice notes. Keep this off unless the person gives an explicit yes. After that yes, run `wa-fix.py config --save-media on`; turn it off with `off`. One option covers every supported type. Videos, forwarded audio and stickers are not saved. Files can be found with `whatsapp_list_attachments` and opened using the returned relative path and local file-reading tools.
+
+If the person asks to transcribe a saved voice note, do it then with whatever tools are already available on the computer. The connector does not install or download a transcription engine or model, and does not transcribe without a request.
+
+
 # whatsapp-recovery: autonomous self-healing for the WhatsApp connector
 
 The WhatsApp connector is a long-running Baileys daemon (`daemon.mjs`) at `__SCRIPTS_DIR__` that maintains the link with the user's WhatsApp, sends outbound messages via Unix socket IPC, and ingests inbound messages into vault markdown. It runs under launchd (`__LAUNCHD_LABEL_DAEMON__`) plus a watchdog (`__LAUNCHD_LABEL_WATCHDOG__`) that catches hung-but-alive states.
