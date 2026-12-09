@@ -1172,6 +1172,57 @@ function resolveContact(nameOrPhone) {
   return { jid: results[0].jid, displayName: results[0].name, kind: results[0].kind }
 }
 
+// 3.1.4: a first send to a bare phone JID (no LID mapping, no session yet)
+// fails server-side: WhatsApp answers the device/key lookup with <error>, and
+// Baileys 6.7.24 surfaces that as a Boom with no status (reported as 500).
+// The phone app sends to the contact's LID instead. Before sending to an
+// individual @s.whatsapp.net JID, ask onWhatsApp: no account → refuse with
+// not_on_whatsapp; a LID → send to the LID. The vault and the audit keep the
+// phone JID so the chat file does not split. Lookup failures fall back to the
+// phone JID (the pre-3.1.4 behaviour) and are audited.
+const PN_LOOKUP_TTL_MS = 6 * 60 * 60 * 1000
+const pnLookupCache = new Map()
+async function resolveSendTarget(resolved) {
+  if (!resolved || resolved.kind !== 'individual' || !String(resolved.jid).endsWith('@s.whatsapp.net')) {
+    return { sendJid: resolved?.jid, via: 'direct' }
+  }
+  const cached = pnLookupCache.get(resolved.jid)
+  if (cached && Date.now() - cached.at < PN_LOOKUP_TTL_MS) return cached.value
+  if (typeof sock?.onWhatsApp !== 'function') return { sendJid: resolved.jid, via: 'pn-unchecked' }
+  let rows
+  try {
+    rows = await sock.onWhatsApp(resolved.jid)
+  } catch (err) {
+    audit('send.lookup_failed', { errorClass: safeErrorClass(err), ...sendErrorDetail(err) })
+    return { sendJid: resolved.jid, via: 'pn-lookup-failed' }
+  }
+  const row = Array.isArray(rows) ? rows.find((r) => r && r.exists) : null
+  if (!row) return { notOnWhatsApp: true, via: 'absent' }
+  const lid = typeof row.lid === 'string' ? row.lid.match(/^(\d+)(?::\d+)?@lid$/) : null
+  const value = lid ? { sendJid: `${lid[1]}@lid`, via: 'lid' } : { sendJid: resolved.jid, via: 'pn' }
+  pnLookupCache.set(resolved.jid, { at: Date.now(), value })
+  return value
+}
+
+function safeErrorClass(err) {
+  const rawName = typeof err?.name === 'string' ? err.name : 'Error'
+  return /^[A-Za-z0-9_.-]{1,64}$/.test(rawName) ? rawName : 'Error'
+}
+
+// The server's own error code and reason, which Baileys keeps in err.data /
+// err.message while reporting a generic 500. Only a server <error> node
+// (integer err.data) is trusted, and only its short condition token such as
+// "item-not-found" is kept: any other message may carry message text or
+// contact names and is never recorded.
+function sendErrorDetail(err) {
+  const out = {}
+  if (!Number.isInteger(err?.data)) return out
+  out.serverCode = err.data
+  const msg = typeof err?.message === 'string' ? err.message.trim() : ''
+  if (/^[a-z][a-z-]{1,39}$/.test(msg)) out.errMsg = msg
+  return out
+}
+
 // Resolve the recipient and apply the same connection / drift guard for both
 // text and document sends. Keep the state recomputation immediately before the
 // outbound guard: stale decrypt evidence must not block a send indefinitely.
@@ -1466,6 +1517,12 @@ async function handleIPCCommand(raw, conn) {
       return
     }
     const { resolved } = guarded
+    const target = await resolveSendTarget(resolved)
+    if (target.notOnWhatsApp) {
+      audit('send.rejected', { ...auditBase, reason: 'not_on_whatsapp' })
+      conn.write(JSON.stringify({ ok: false, cause: 'not_on_whatsapp', error: 'Ese número no tiene WhatsApp. Revisa el número antes de volver a intentarlo.' }) + '\n')
+      return
+    }
     const limitCause = takeSendSlot(resolved.jid)
     if (limitCause) {
       audit('send.limited', { cause: limitCause, chatType: resolved.kind === 'group' ? 'group' : 'individual', chatHash: crypto.createHash('sha256').update(resolved.jid).digest('hex').slice(0, 12) })
@@ -1474,7 +1531,7 @@ async function handleIPCCommand(raw, conn) {
     }
     try {
       const sendOpts = outboundOptions()
-      const sentMsg = await humanSender.send(sock, resolved.jid, { text: cmd.text }, { human: sendOpts.humanSend, readBeforeReply: sendOpts.readBeforeReply })
+      const sentMsg = await humanSender.send(sock, target.sendJid, { text: cmd.text }, { human: sendOpts.humanSend, readBeforeReply: sendOpts.readBeforeReply })
       // Re-evaluate state after a send. A successful outbound send does NOT
       // prove reception works; only a real inbound speaks to reception.
       recentSuccessfulSends.push(Date.now())
@@ -1493,7 +1550,7 @@ async function handleIPCCommand(raw, conn) {
         appendMessage(resolved.jid, SENDER_NAME, cmd.text, ts)
         lastOutboundAt = new Date().toISOString()
         audit('send.ok', { ...auditBase, jid: jidBare(resolved.jid),
-                           kind: resolved.kind, msgId: sentMsg?.key?.id })
+                           kind: resolved.kind, msgId: sentMsg?.key?.id, via: target.via })
         logger.info({
           jid: resolved.jid.split('@')[0],
           msgId: sentMsg?.key?.id,
@@ -1506,13 +1563,16 @@ async function handleIPCCommand(raw, conn) {
       conn.write(JSON.stringify({ ok: true, jid: resolved.jid, displayName: resolved.displayName, kind: resolved.kind, msgId: sentMsg?.key?.id }) + '\n')
     } catch (err) {
       if (err?.cause === 'send_timeout' || (err?.cause === 'send_unconfirmed' && err.detailCause === 'send_timeout')) audit('send.timeout', { cause: 'send_timeout' })
-      const rawName = typeof err?.name === 'string' ? err.name : 'Error'
-      const errorClass = /^[A-Za-z0-9_.-]{1,64}$/.test(rawName) ? rawName : 'Error'
+      const errorClass = safeErrorClass(err)
       const boomCode = err?.output?.statusCode
+      const detail = sendErrorDetail(err)
       audit('send.failed', {
         errorClass,
         ...(Number.isInteger(boomCode) ? { boomCode } : {}),
+        ...detail,
+        via: target.via,
       })
+      logger.warn({ errorClass, ...detail, via: target.via }, 'Outbound send failed')
       conn.write(JSON.stringify({
         ok: false,
         error: err?.cause === 'send_unconfirmed'
@@ -1551,6 +1611,12 @@ async function handleIPCCommand(raw, conn) {
       return
     }
 
+    const target = await resolveSendTarget(guarded.resolved)
+    if (target.notOnWhatsApp) {
+      replyError('not_on_whatsapp', 'Ese número no tiene WhatsApp. Revisa el número antes de volver a intentarlo.')
+      return
+    }
+    base.via = target.via
     const fileName = typeof cmd.fileName === 'string' && cmd.fileName ? path.basename(cmd.fileName) : path.basename(String(cmd.path || ''))
     if (documentNameBlocked(fileName)) {
       replyError('blocked_name', 'No está permitido enviar ese archivo.')
@@ -1601,7 +1667,7 @@ async function handleIPCCommand(raw, conn) {
         return
       }
       const sendOpts = outboundOptions()
-      const sentMsg = await humanSender.send(sock, guarded.resolved.jid, payload, { human: sendOpts.humanSend, readBeforeReply: sendOpts.readBeforeReply, document: true })
+      const sentMsg = await humanSender.send(sock, target.sendJid, payload, { human: sendOpts.humanSend, readBeforeReply: sendOpts.readBeforeReply, document: true })
       recentSuccessfulSends.push(Date.now())
       _recomputeDaemonState('send.success')
       if (sentMsg?.key?.id && sentMsg.message) { rememberMessage(sentMsg.key, sentMsg.message); saveMessageStore() }
@@ -1615,7 +1681,10 @@ async function handleIPCCommand(raw, conn) {
       conn.write(JSON.stringify({ ok: true, msgId: sentMsg?.key?.id, bytes: fileResult.bytes, sha256, displayName: safeDocumentDisplayName(guarded.resolved.displayName, guarded.resolved.kind), kind: guarded.resolved.kind }) + '\n')
     } catch (err) {
       base.result = 'failed'
-      base.errorClass = typeof err?.name === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(err.name) ? err.name : 'Error'
+      base.errorClass = safeErrorClass(err)
+      Object.assign(base, sendErrorDetail(err))
+      if (Number.isInteger(err?.output?.statusCode)) base.boomCode = err.output.statusCode
+      logger.warn({ errorClass: base.errorClass, ...sendErrorDetail(err), via: target.via }, 'Outbound document failed')
       if (err?.cause === 'send_timeout' || err?.cause === 'socket_changed' || err?.cause === 'send_unconfirmed') {
         const cause = err.cause
         const detailCause = cause === 'send_unconfirmed' ? err.detailCause : undefined

@@ -430,6 +430,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               ? 'No envié el mensaje: se alcanzó el límite configurado de envíos por hora.'
               : resp.cause === 'recipient_limit'
                 ? 'No envié el mensaje: se alcanzó el límite configurado de destinatarios nuevos por hora.'
+              : resp.cause === 'not_on_whatsapp'
+                ? 'No envié el mensaje: ese número no tiene WhatsApp. Revisa el número antes de volver a intentarlo.'
                 : 'No pude enviar el mensaje por WhatsApp. Vuelve a intentarlo en un momento; si sigue fallando, System 3 revisará la conexión.',
           }],
           isError: true,

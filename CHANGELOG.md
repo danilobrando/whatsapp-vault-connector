@@ -13,6 +13,7 @@ is kept alongside in [CHANGELOG.es.md](CHANGELOG.es.md).
 - Transactional upgrades with rollback, a Baileys downgrade guard that lets the supported 6.17.x → 6.7.22+ migration through after a session backup, compatibility with older clone updaters, and a separate MCP package.
 
 ### Fixed
+- The first message to a phone number the line has never written to failed with a generic `500`: Baileys 6.7.24 addresses it by phone number, and WhatsApp rejects the device lookup for a number without a LID. Before sending to an individual phone JID, the daemon now asks `onWhatsApp`: a number with no account gets `not_on_whatsapp` and nothing is sent; a number with a LID is sent to that LID (the vault keeps the phone chat). If the lookup itself fails, the send goes to the phone number as before. Failed sends now record the server's code (`serverCode`) and a sanitized reason (`errMsg`, digits masked) in the audit (3.1.4).
 - After Baileys 6.7.24 processes a decryptable message and sends its receipt, the daemon ACKs the original message stanza once. `WA_GENERAL_ACK=0` disables this behavior; retry NACKs remain unchanged.
 - On Baileys 6.7.24, the macOS daemon now acknowledges the original stanza when a message from a linked device decrypts in a LID chat and its sender receipt lacks a recipient. Set `WA_LID_SENDER_ACK=0` to disable this workaround.
 - The daemon (on Baileys 6.7.24; not `sync.mjs` or Windows) now acknowledges the original message after a failed decryption retry receipt, including at the retry limit; `WA_UNDECRYPTABLE_ACK=0` disables the workaround.

@@ -60,7 +60,8 @@ let __testCalls = []
 let __testAppends = []
 let __testSendError = null
 let __testLogRows = []
-export function __testState({ connected: isConnected = true, drift = false, decryptFailures = false, sendError = null, appendError = null, socketChangedBeforeSend = false } = {}) {
+export function __testState({ connected: isConnected = true, drift = false, decryptFailures = false, sendError = null, appendError = null, socketChangedBeforeSend = false, onWhatsApp = null } = {}) {
+  pnLookupCache.clear()
   connected = isConnected
   daemonState = isConnected ? 'CONNECTED' : 'RECONNECTING'
   decryptFailRing.splice(0, decryptFailRing.length,
@@ -76,6 +77,7 @@ export function __testState({ connected: isConnected = true, drift = false, decr
     if (__testSendError) throw __testSendError
     return { key: { id: 'fixture-msg-id' }, message: { documentMessage: {} } }
   } }
+  if (onWhatsApp) sock.onWhatsApp = onWhatsApp
   humanSender.socketChanged?.(sock)
   if (socketChangedBeforeSend) humanSender.socketChanged?.({})
   appendMessage = (...args) => { if (appendError) throw appendError; __testAppends.push(args) }
@@ -409,4 +411,117 @@ test('ac006: acta de la celda real Mac/teléfono (falla hasta aportar evidencia)
   assert.ok(ok && ok.ipc?.ok === true && ok.phone?.received === true && ok.sha256Before === ok.sha256Sent, 'caso exitoso incompleto')
   assert.ok(changed && changed.ipc?.ok === false && changed.ipc?.cause === 'sha_mismatch' && changed.phone?.received === false, 'caso alterado incompleto')
   assert.ok(!/\d{7,}|@s\.whatsapp|@lid|@g\.us/.test(JSON.stringify(acta).replace(/\b[0-9a-f]{64}\b/g, '<sha256>')), 'el acta contiene identificadores')
+})
+
+// 3.1.4: a first send to a bare phone number goes through onWhatsApp and the
+// contact's LID; the server's error detail reaches the audit. Fixture numbers
+// only (555…); never a real contact.
+const LID_PN = '5550100@s.whatsapp.net'
+const LID_JID = '279000000000001@lid'
+const lidLookup = (rows, calls) => async (jid) => { calls.push(jid); if (rows instanceof Error) throw rows; return rows }
+const lidText = (extra = {}) => { const jid = extra.jid || LID_PN; return { cmd: 'send', to: jid, jid, text: 'hola', client: 'lid-test', ...extra } }
+const lidDoc = (f, extra = {}) => ({ cmd: 'send_document', jid: LID_PN, path: put(f, 'lid.pdf', '%PDF-lid'), client: 'lid-test', ...extra })
+
+for (const kind of ['send', 'send_document']) {
+  const make = (f, extra) => kind === 'send' ? lidText(extra) : lidDoc(f, extra)
+
+  test(`3.1.4 ${kind}: número con LID se envía al LID y el vault conserva el número`, async () => {
+    const f = await loadDaemonHarness()
+    try {
+      const calls = []
+      f.daemon.__testState({ onWhatsApp: lidLookup([{ jid: LID_PN, exists: true, lid: '279000000000001:0@lid' }], calls) })
+      assert.equal((await f.daemon.__testCommand(make(f))).ok, true)
+      assert.deepEqual(calls, [LID_PN])
+      assert.equal(f.daemon.__testCallsRead()[0].jid, LID_JID)
+      assert.equal(f.daemon.__testAppendsRead()[0][0], LID_PN)
+      assert.equal(f.daemon.__testAuditRows().at(-1).via, 'lid')
+      assert.equal((await f.daemon.__testCommand(make(f))).ok, true)
+      assert.equal(calls.length, 1, 'el resultado queda en caché')
+      assert.equal(f.daemon.__testCallsRead()[1].jid, LID_JID)
+    } finally { fs.rmSync(f.temp, { recursive: true, force: true }) }
+  })
+
+  test(`3.1.4 ${kind}: número sin WhatsApp no se envía y responde not_on_whatsapp`, async () => {
+    const f = await loadDaemonHarness()
+    try {
+      f.daemon.__testState({ onWhatsApp: lidLookup([], []) })
+      const r = await f.daemon.__testCommand(make(f))
+      assert.equal(r.ok, false)
+      assert.equal(r.cause, 'not_on_whatsapp')
+      assert.match(r.error, /no tiene WhatsApp/)
+      assert.equal(f.daemon.__testCallsRead().length, 0)
+      assert.ok(f.daemon.__testAuditRows().some((row) => row.reason === 'not_on_whatsapp' || row.result === 'not_on_whatsapp'))
+    } finally { fs.rmSync(f.temp, { recursive: true, force: true }) }
+  })
+
+  test(`3.1.4 ${kind}: si la consulta falla, envía al número como antes y lo audita`, async () => {
+    const f = await loadDaemonHarness()
+    try {
+      const boom = Object.assign(new Error('bad-request 5551234567'), { data: 400 })
+      f.daemon.__testState({ onWhatsApp: lidLookup(boom, []) })
+      assert.equal((await f.daemon.__testCommand(make(f))).ok, true)
+      assert.equal(f.daemon.__testCallsRead()[0].jid, LID_PN)
+      const failed = f.daemon.__testAuditRows().find((row) => row.event === 'send.lookup_failed')
+      assert.equal(failed.serverCode, 400)
+      assert.doesNotMatch(JSON.stringify(failed), /5551234567/)
+    } finally { fs.rmSync(f.temp, { recursive: true, force: true }) }
+  })
+
+  test(`3.1.4 ${kind}: existe sin LID se envía al número`, async () => {
+    const f = await loadDaemonHarness()
+    try {
+      f.daemon.__testState({ onWhatsApp: lidLookup([{ jid: LID_PN, exists: true }], []) })
+      assert.equal((await f.daemon.__testCommand(make(f))).ok, true)
+      assert.equal(f.daemon.__testCallsRead()[0].jid, LID_PN)
+    } finally { fs.rmSync(f.temp, { recursive: true, force: true }) }
+  })
+
+  test(`3.1.4 ${kind}: el error del servidor queda en el audit con código y motivo saneado`, async () => {
+    const f = await loadDaemonHarness()
+    try {
+      const err = Object.assign(new Error('item-not-found'), { data: 404, output: { statusCode: 500 } })
+      f.daemon.__testState({ onWhatsApp: lidLookup([{ jid: LID_PN, exists: true, lid: LID_JID }], []), sendError: err })
+      const r = await f.daemon.__testCommand(make(f))
+      assert.equal(r.ok, false)
+      const row = f.daemon.__testAuditRows().find((x) => x.event === 'send.failed' || (x.event === 'document.attempt' && x.result === 'failed'))
+      assert.equal(row.serverCode, 404)
+      assert.equal(row.boomCode, 500)
+      assert.equal(row.errMsg, 'item-not-found')
+      assert.equal(row.via, 'lid')
+      assert.doesNotMatch(JSON.stringify(f.daemon.__testAuditRows()), /5559876543210|hola/)
+      assert.doesNotMatch(JSON.stringify(r), /item-not-found|5559876543210/)
+    } finally { fs.rmSync(f.temp, { recursive: true, force: true }) }
+  })
+
+  test(`3.1.4 ${kind}: un mensaje de error libre nunca llega al audit`, async () => {
+    const f = await loadDaemonHarness()
+    try {
+      for (const err of [
+        Object.assign(new Error('timeout for Juan Perez 5559876543210'), { data: 500 }),
+        Object.assign(new Error('PRIVATE_BODY_FRAGMENT'), { output: { statusCode: 503 } }),
+      ]) {
+        f.daemon.__testClearAudit()
+        f.daemon.__testState({ onWhatsApp: lidLookup([{ jid: LID_PN, exists: true, lid: LID_JID }], []), sendError: err })
+        await f.daemon.__testCommand(make(f))
+        const audit = JSON.stringify(f.daemon.__testAuditRows())
+        assert.doesNotMatch(audit, /Juan|Perez|5559876543210|PRIVATE_BODY_FRAGMENT|errMsg/)
+      }
+    } finally { fs.rmSync(f.temp, { recursive: true, force: true }) }
+  })
+}
+
+test('3.1.4: grupos y destinos @lid no consultan onWhatsApp', async () => {
+  const f = await loadDaemonHarness()
+  try {
+    const calls = []
+    f.daemon.__testState({ onWhatsApp: lidLookup([], calls) })
+    assert.equal((await f.daemon.__testCommand(lidText({ jid: LID_JID }))).ok, true)
+    assert.equal((await f.daemon.__testCommand(lidText({ jid: '120363000000000001@g.us' }))).ok, true)
+    assert.deepEqual(calls, [])
+  } finally { fs.rmSync(f.temp, { recursive: true, force: true }) }
+})
+
+test('3.1.4: el MCP de texto explica not_on_whatsapp sin pedir reintentar', () => {
+  const mcp = fs.readFileSync(path.join(SCRIPTS, 'mcp', 'mcp-server.mjs'), 'utf8')
+  assert.match(mcp, /resp\.cause === 'not_on_whatsapp'\s*\n\s*\? 'No envié el mensaje: ese número no tiene WhatsApp/)
 })
