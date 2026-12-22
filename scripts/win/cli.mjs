@@ -302,6 +302,13 @@ export function usage() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  // A request Baileys makes in the background (a retry for an undecryptable
+  // message) must not end the capture; anything else still fails loudly.
+  process.on('unhandledRejection', (err) => {
+    if (err?.isBoom && /@whiskeysockets[\\/]baileys[\\/]/.test(String(err?.stack || ''))) return
+    process.stderr.write(`error: ${err && err.message ? err.message : err}\n`)
+    process.exit(exitCodeFor(err))
+  })
   main().then(
     (code) => process.exit(code),
     (err) => {
