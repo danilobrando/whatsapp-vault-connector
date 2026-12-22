@@ -25,7 +25,8 @@ async function harness() {
   src = src.replace(/const logger = pino\(\{[\s\S]*?\n\}\)/, `const logger = { debug() {}, info() {}, warn() {}, error() {}, fatal() {} }`)
   src = src.replace("if (process.env.WA_DAEMON_IMPORT_ONLY !== '1') {", `export const __test = {
     setup({ connected: c = true, socket = null } = {}) { connected = c; sock = socket; daemonState = c ? 'CONNECTED' : 'DISCONNECTED'; decryptFailRing.splice(0); lastPreKeyRepairAt = 0; preKeyRepairBaseline = 0; preKeyRepairOutcome = null; connectionGeneration = 1; },
-    push: pushDecryptFail, repair: maybeRepairPreKeys, health: inboundHealth,
+    push: (jid, reason) => pushDecryptFail(jid, crypto.randomUUID(), reason), // each call is a distinct message
+    repair: maybeRepairPreKeys, health: inboundHealth,
     command: async cmd => { let response = ''; await handleIPCCommand(JSON.stringify(cmd), { write(v) { response += v } }); return JSON.parse(response) },
     async status() { let response = ''; await handleIPCCommand(JSON.stringify({ cmd: 'status' }), { write(v) { response += v } }); return JSON.parse(response) },
     load: loadState, save: saveState, getState: () => ({ lastPreKeyRepairAt, preKeyRepairBaseline, preKeyRepairBaselineStart, preKeyRepairOutcome }),

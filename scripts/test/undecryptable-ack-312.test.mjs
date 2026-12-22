@@ -907,6 +907,7 @@ test('pending eviction counts originals, logs no identifiers and reaches the rea
       signalSince: '2026-01-01T00:00:00.000Z', pruneRings() {},
       _recomputeDaemonState() {},
       connected: true, daemonState: 'CONNECTED', offlineGuard: null, forcedFlushesTotal: 0,
+      pauseExpiry: () => 0, servicePaused: false, loggedOutDormant: false,
       undecryptableAcksTotal: 3, undecryptableAcksFailed: 1,
       lidSenderAcksTotal: 5, lidSenderAcksFailed: 2,
       generalMessageAcksTotal: 9, generalMessageAcksFailed: 4,
