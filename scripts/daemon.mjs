@@ -62,7 +62,7 @@ import { pipeline } from 'node:stream/promises'
 import { Transform } from 'node:stream'
 import path from 'path'
 import net from 'net'
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { createRequire } from 'module'
 import { fileURLToPath } from 'url'
 
@@ -175,6 +175,9 @@ const SOCKET_PATH = process.env.WA_SOCKET_PATH || path.join(RUN_DIR, 'daemon.soc
 const LEGACY_SOCKET_PATH = process.env.WA_LEGACY_SOCKET_PATH || '/tmp/whatsapp-daemon.sock'
 const MSGSTORE_FILE = path.join(__dir, '.message_store.json')
 const HEARTBEAT_FILE = path.join(__dir, '.daemon_heartbeat')
+const PAUSE_FILE = path.join(__dir, '.wa-paused')
+const LOGGED_OUT_FILE = path.join(__dir, '.wa-logged-out')
+const PROCESS_HISTORY_MS = 7 * 24 * 60 * 60 * 1000
 // Product decision D-1714: the connector is generic. Flip this one constant
 // only if Danny changes the policy protecting this connector's own credentials.
 const PROTECT_OWN_CREDENTIALS = true
@@ -343,6 +346,10 @@ let connecting = false          // single-flight guard for connect()
 let contactsLoaded = false      // contact store is ~316 MB; parse it once
 let reconnectScheduled = false  // exactly one pending reconnect timer
 let disconnectedSince = null
+let processRuns = []
+let currentProcessRun = null
+let loggedOutDormant = false
+let servicePaused = false
 
 // Disconnect codes worth acting on differently. Deliberately SHORT: a full
 // code->action table was tested against this vault's own history and refuted —
@@ -385,7 +392,8 @@ let preKeyRepairBaselineStart = 0
 let preKeyRepairOutcome = null
 let decryptFingerprintKey = crypto.randomBytes(32)
 const inboundRing = []         // [{ts, jid}] real inbound, pruned to 24h
-const decryptFailRing = []     // [{ts, chat, kind, reason, grace}] Signal failures, pruned to 24h
+const decryptFailRing = []     // One pending entry per HMAC(chat + message id), pruned to 24h
+const decryptRecoveredRing = [] // [{ts}] failed messages later received decrypted, pruned to 24h
 const RING_WINDOW_MS = 24 * 60 * 60 * 1000
 
 // Bare number/id of a jid: "PHONE_NUMBER@s.whatsapp.net" -> "PHONE_NUMBER"
@@ -469,14 +477,35 @@ function jidBare(jid) {
 // They are still recorded; they just do not vote on the drift verdict.
 const DECRYPT_GRACE_MS = Number(process.env.WA_DECRYPT_GRACE_MS ?? 180000)
 
-function pushDecryptFail(jid, reason) {
+// >>> message-failure-accounting
+function decryptMessageFingerprint(jid, msgId) {
+  const bare = jidBare(jid)
+  const kind = String(jid || '').endsWith('@g.us') ? 'group' : 'individual'
+  return crypto.createHmac('sha256', decryptFingerprintKey)
+    .update(`${kind}:${bare}\0${String(msgId || '')}`).digest('hex')
+}
+
+function pushDecryptFail(jid, msgId, reason) {
   const now = Date.now()
   const grace = (now - new Date(startedAt).getTime()) < DECRYPT_GRACE_MS
   const bare = jidBare(jid)
   const kind = String(jid || '').endsWith('@g.us') ? 'group' : 'individual'
   const chat = crypto.createHmac('sha256', decryptFingerprintKey).update(`${kind}:${bare}`).digest('hex').slice(0, 10)
-  decryptFailRing.push({ ts: now, chat, kind, fingerprintVersion: 2, reason: String(reason || 'unknown'), grace })
+  const message = decryptMessageFingerprint(jid, msgId)
+  if (decryptFailRing.some(entry => entry.message === message)) return false
+  decryptFailRing.push({ ts: now, message, chat, kind, fingerprintVersion: 3, reason: String(reason || 'unknown'), grace })
+  return true
 }
+
+function recoverDecryptFail(jid, msgId) {
+  const message = decryptMessageFingerprint(jid, msgId)
+  const index = decryptFailRing.findIndex(entry => entry.message === message)
+  if (index < 0) return false
+  decryptFailRing.splice(index, 1)
+  decryptRecoveredRing.push({ ts: Date.now() })
+  return true
+}
+// <<< message-failure-accounting
 
 // Steady-state rate: what the drift verdict is allowed to see.
 function countDecryptSteady(ms) {
@@ -497,7 +526,27 @@ function pruneRings() {
   const cutoff = Date.now() - RING_WINDOW_MS
   while (inboundRing.length && inboundRing[0].ts < cutoff) inboundRing.shift()
   while (decryptFailRing.length && decryptFailRing[0].ts < cutoff) decryptFailRing.shift()
+  while (decryptRecoveredRing.length && decryptRecoveredRing[0].ts < cutoff) decryptRecoveredRing.shift()
 }
+
+// >>> process-history-health
+function processHistoryHealth() {
+  const now = Date.now()
+  const starts24h = processRuns.filter(run => {
+    const ts = new Date(run.startedAt).getTime()
+    return Number.isFinite(ts) && ts >= now - 86400000
+  }).length
+  const crashes = processRuns.filter(run => {
+    const ts = new Date(run.endedAt || '').getTime()
+    return run.clean === false && run.reason !== 'logged_out' && Number.isFinite(ts)
+  })
+  return {
+    starts24h,
+    crashes1h: crashes.filter(run => new Date(run.endedAt).getTime() >= now - 3600000).length,
+    crashes24h: crashes.filter(run => new Date(run.endedAt).getTime() >= now - 86400000).length,
+  }
+}
+// <<< process-history-health
 
 function countSince(ring, ms) {
   const cutoff = Date.now() - ms
@@ -546,6 +595,7 @@ function inboundHealth() {
     decryptFail1h: countSince(decryptFailRing, 60 * 60 * 1000),
     decryptFail1hSteady: countDecryptSteady(60 * 60 * 1000),
     decryptFail24h: decryptFailRing.length,
+    decryptRecovered24h: decryptRecoveredRing.length,
     decryptReceptionDegraded: countDecryptSteady(60 * 60 * 1000) >= DRIFT_DECRYPT_1H,
     preKeyRepairNeedsRelinkQuestion: Boolean(preKeyRepairOutcome?.needsQuestion && Date.now() <= preKeyRepairOutcome.at + 30 * 60 * 1000),
     decryptFailureChats1h: [...new Map(decryptFailRing.filter(e => e.ts >= Date.now() - 3600000 && !e.grace).map(e => [`${e.kind}:${e.chat}`, { kind: e.kind, fingerprint: e.chat }])).values()],
@@ -553,6 +603,7 @@ function inboundHealth() {
     disconnectedSince,
     signalSince,
     signalWindowComplete: Boolean(signalSince && (Date.now() - new Date(signalSince).getTime()) >= RING_WINDOW_MS),
+    ...processHistoryHealth(),
   }
 }
 
@@ -612,6 +663,7 @@ function _trimWindow(arr, now) {
 }
 
 function _recomputeDaemonState(reason) {
+  if (loggedOutDormant) return
   const prev = daemonState
   const now = Date.now()
   _trimWindow(recentReconnects, now)
@@ -878,6 +930,11 @@ function loadState() {
   if (fs.existsSync(STATE_FILE)) {
     try {
       const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))
+      const persistedDecryptKeyValid = /^[a-f0-9]{64}$/i.test(raw.decryptFingerprintKey || '')
+      if (persistedDecryptKeyValid) {
+        decryptFingerprintKey = Buffer.from(raw.decryptFingerprintKey, 'hex')
+      }
+      processRuns = Array.isArray(raw.processRuns) ? raw.processRuns.filter(run => run && typeof run.startedAt === 'string') : []
       processedIds = new Map(Object.entries(raw.processedIds || {}).map(([jid, ids]) => [jid, Array.isArray(ids) ? ids.slice(-2000) : []]))
       // Restore the inbound signal across restarts so the 24-hour observation
       // window and inbound-freshness health check survive watchdog restarts.
@@ -891,6 +948,7 @@ function loadState() {
       preKeyRepairOutcome = raw.preKeyRepairOutcome || null
       const cutoff = Date.now() - RING_WINDOW_MS
       for (const e of raw.inboundRing || []) if (e && e.ts > cutoff) inboundRing.push(e)
+      for (const e of raw.decryptRecoveredRing || []) if (e && e.ts > cutoff) decryptRecoveredRing.push(e)
       // Backfill the grace flag on entries recorded before it existed, using the
       // same rule new entries get: a failure within DECRYPT_GRACE_MS of a process
       // start is renegotiation churn, not drift. Without this, an upgrade's own
@@ -903,7 +961,7 @@ function loadState() {
         if (e.grace === undefined) {
           e.grace = Math.abs(e.ts - startMs) < DECRYPT_GRACE_MS
         }
-        if (e.fingerprintVersion === 2) decryptFailRing.push(e)
+        if (persistedDecryptKeyValid && e.fingerprintVersion === 3 && typeof e.message === 'string' && /^[a-f0-9]{64}$/.test(e.message)) decryptFailRing.push(e)
       }
       return
     } catch { /* corrupt — start fresh */ }
@@ -925,12 +983,45 @@ function saveState() {
     lastOutboundAt,
     inboundRing,
     decryptFailRing,
+    decryptRecoveredRing,
+    decryptFingerprintKey: decryptFingerprintKey.toString('hex'),
+    processRuns,
     lastPreKeyRepairAt,
     preKeyRepairBaseline,
     preKeyRepairBaselineStart,
     preKeyRepairOutcome,
   }), 'utf8')
 }
+
+// >>> process-run-lifecycle
+function beginProcessRun() {
+  const now = Date.now()
+  const iso = new Date(now).toISOString()
+  for (const run of processRuns) {
+    if (!run.endedAt) {
+      run.endedAt = iso
+      run.clean = false
+      run.reason = 'unobserved_exit'
+    }
+  }
+  currentProcessRun = { startedAt: iso, endedAt: null, clean: null, reason: null }
+  processRuns.push(currentProcessRun)
+  processRuns = processRuns.filter(run => {
+    const started = new Date(run.startedAt).getTime()
+    const ended = new Date(run.endedAt || '').getTime()
+    return started >= now - PROCESS_HISTORY_MS || ended >= now - PROCESS_HISTORY_MS
+  })
+  try { saveState() } catch (err) { logger.warn({ errorClass: err?.name || 'Error' }, 'Could not persist daemon start history') }
+}
+
+function finishProcessRun(clean, reason) {
+  if (!currentProcessRun || currentProcessRun.endedAt) return
+  currentProcessRun.endedAt = new Date().toISOString()
+  currentProcessRun.clean = Boolean(clean)
+  currentProcessRun.reason = String(reason || (clean ? 'signal' : 'unexpected_exit'))
+  try { saveState() } catch (err) { logger.warn({ errorClass: err?.name || 'Error' }, 'Could not persist daemon exit history') }
+}
+// <<< process-run-lifecycle
 
 // Baileys 6.7.24 checks the actual server inventory and uploads only when it
 // falls below its own operational threshold. Persist the throttle in existing
@@ -1761,7 +1852,7 @@ async function handleIPCCommand(raw, conn) {
 // concurrent connect() calls would have two sockets writing the same
 // baileys_auth/ directory, which is one way session state drifts.
 function scheduleReconnect(delayMs, reason) {
-  if (reconnectScheduled || connecting) return
+  if (servicePaused || pauseExpiry() > 0 || loggedOutDormant || reconnectScheduled || connecting) return
   reconnectScheduled = true
   const jittered = Math.max(0, Math.round(delayMs * (1 + (Math.random() - 0.5) * 0.5)))
   logger.warn({ reason, reconnectIn: jittered }, 'Reconnect scheduled')
@@ -1781,6 +1872,7 @@ function scheduleReconnect(delayMs, reason) {
 }
 
 async function connect() {
+  if (servicePaused || pauseExpiry() > 0 || loggedOutDormant) return
   if (connecting) { logger.warn('connect() re-entered; ignoring'); return }
   connecting = true
   try {
@@ -2196,6 +2288,7 @@ async function _connect() {
   }
   if (!fs.existsSync(AUTH_DIR)) {
     logger.fatal('No baileys_auth/ found. Run sync.mjs first.')
+    finishProcessRun(false, 'missing_auth')
     process.exit(1)
   }
 
@@ -2383,7 +2476,7 @@ async function _connect() {
       // the literal reason. This is the positive evidence used for DRIFT; the
       // old code discarded it one line below, at `if (!text) continue`.
       if (msg.messageStubType === 2) {
-        pushDecryptFail(jid, msg.messageStubParameters?.[0] ?? 'unknown')
+        pushDecryptFail(jid, msgId, msg.messageStubParameters?.[0] ?? 'unknown')
       }
       humanSender.add(msg)
 
@@ -2395,7 +2488,12 @@ async function _connect() {
         else if (media.audioMessage?.ptt) text = '[Voice note]'
         else continue
       }
-      if (!text) continue
+      if (!text) {
+        // Decrypted, with nothing to write (a reaction, a protocol message):
+        // it is no longer an undecryptable message.
+        if (msg.message && msg.messageStubType !== 2 && typeof recoverDecryptFail === 'function') recoverDecryptFail(jid, msgId)
+        continue
+      }
 
       const isGroup = isJidGroup(jid) || jid.includes('@broadcast')
       const senderName = getSenderName(msg, isGroup)
@@ -2407,6 +2505,7 @@ async function _connect() {
         if (messageText) text = messageText
         appendMessage(jid, senderName, text, ts)
         markProcessed(jid, msgId)
+        if (typeof recoverDecryptFail === 'function') recoverDecryptFail(jid, msgId)
         coordinator.release(jid, msgId)
         // Which lane does this belong to? A message counts as real inbound only
         // if it fails all three ownership tests. Getting this wrong is exactly
@@ -2526,6 +2625,8 @@ async function _connect() {
     if (connection === 'open') {
       thisGuard.open()
       connected = true
+      loggedOutDormant = false
+      try { fs.unlinkSync(LOGGED_OUT_FILE) } catch {}
       reconnectDelay = 3000
       disconnectedSince = null
       // Resolve our own number so self-sent messages can be excluded from the
@@ -2547,10 +2648,10 @@ async function _connect() {
       const code = lastDisconnect?.error?.output?.statusCode
       if (code === DisconnectReason.loggedOut) {
         daemonState = 'LOGGED_OUT'
-        const temp = `${HEARTBEAT_FILE}.logout-${process.pid}`
-        fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, connected: false, state: daemonState }), { mode: 0o600 })
-        fs.renameSync(temp, HEARTBEAT_FILE)
-        logger.fatal('Logged out by WhatsApp. Re-authenticate with sync.mjs.')
+        loggedOutDormant = true
+        recordLoggedOut()
+        finishProcessRun(false, 'logged_out')
+        logger.fatal('Logged out by WhatsApp. Re-pairing needs the phone; credentials were kept.')
         releaseLock()
         process.exit(2)
       }
@@ -2577,7 +2678,104 @@ async function _connect() {
 
 // ── Periodic tasks ───────────────────────────────────────────────────────────
 
+// >>> runtime-recovery-state
+function pauseExpiry() {
+  try {
+    const expiry = Number(fs.readFileSync(PAUSE_FILE, 'utf8').trim())
+    return Number.isFinite(expiry) && expiry > Date.now() / 1000 ? expiry : 0
+  } catch { return 0 }
+}
+
+function cleanupOrphanHeartbeatTemps() {
+  let names = []
+  try { names = fs.readdirSync(__dir) } catch { return }
+  for (const name of names) {
+    const match = /^\.daemon_heartbeat\.tmp-(\d+)$/.exec(name)
+    if (!match) continue
+    const pid = Number(match[1])
+    let alive = true
+    try { process.kill(pid, 0) } catch (err) { if (err?.code === 'ESRCH') alive = false }
+    if (!alive) { try { fs.unlinkSync(path.join(__dir, name)) } catch {} }
+  }
+}
+
+function authCredentialFingerprint() {
+  try {
+    const creds = fs.readFileSync(path.join(AUTH_DIR, 'creds.json'))
+    return crypto.createHmac('sha256', decryptFingerprintKey).update(creds).digest('hex')
+  } catch { return 'missing' }
+}
+
+function matchingLoggedOutMarker() {
+  try {
+    const data = JSON.parse(fs.readFileSync(LOGGED_OUT_FILE, 'utf8'))
+    if (data.fingerprint === authCredentialFingerprint()) return true
+    fs.unlinkSync(LOGGED_OUT_FILE)
+  } catch {}
+  return false
+}
+
+function recordLoggedOut() {
+  try {
+    fs.writeFileSync(LOGGED_OUT_FILE, JSON.stringify({
+      fingerprint: authCredentialFingerprint(),
+      at: new Date().toISOString(),
+    }), { mode: 0o600 })
+  } catch (err) { logger.warn({ errorClass: err?.name || 'Error' }, 'Could not persist logged-out state') }
+  const temp = `${HEARTBEAT_FILE}.logout-${process.pid}`
+  try {
+    fs.writeFileSync(temp, JSON.stringify({ ts: new Date().toISOString(), pid: process.pid,
+      connected: false, state: 'LOGGED_OUT', ...inboundHealth() }), { mode: 0o600 })
+    fs.renameSync(temp, HEARTBEAT_FILE)
+  } catch (err) {
+    try { fs.unlinkSync(temp) } catch {}
+    logger.warn({ errorClass: err?.name || 'Error' }, 'Could not publish logged-out heartbeat')
+  }
+}
+// <<< runtime-recovery-state
+
+// >>> bounded-log-rotation
+function rotateLaunchdLogs() {
+  const maxBytes = 10 * 1024 * 1024
+  for (const logPath of [path.join(__dir, 'logs', 'daemon-stdout.log'), path.join(__dir, 'logs', 'daemon-stderr.log')]) {
+    let fd
+    try {
+      const size = fs.statSync(logPath).size
+      if (size <= maxBytes) continue
+      const previous = `${logPath}.1`
+      const older = `${logPath}.2`
+      try { if (fs.existsSync(previous)) fs.copyFileSync(previous, older) } catch {}
+      fd = fs.openSync(logPath, 'r')
+      const length = Math.min(size, maxBytes)
+      const tail = Buffer.alloc(length)
+      const read = fs.readSync(fd, tail, 0, length, Math.max(0, size - length))
+      fs.closeSync(fd); fd = undefined
+      fs.writeFileSync(previous, tail.subarray(0, read))
+      fs.truncateSync(logPath, 0)
+    } catch {
+      if (fd !== undefined) { try { fs.closeSync(fd) } catch {} }
+      // Logging must never make the daemon exit, especially when the disk is full.
+    }
+  }
+}
+// <<< bounded-log-rotation
+
+// The watchdog restarts the daemon; the daemon brings the watchdog back if its
+// job was unloaded. wa-fix.py decides ownership and honors a live update.
+function ensureWatchdogLoaded() {
+  if (process.platform !== 'darwin') return
+  execFile('python3', [path.join(__dir, 'wa-fix.py'), 'ensure-watchdog'], { timeout: 30000 }, (err) => {
+    if (err) logger.warn({ code: err.code ?? null }, 'Could not make sure the watchdog job is loaded')
+  })
+}
+
 function startPeriodicTasks() {
+  setTimeout(ensureWatchdogLoaded, 2 * 60 * 1000).unref()
+  setInterval(ensureWatchdogLoaded, 10 * 60 * 1000).unref()
+  rotateLaunchdLogs()
+  setInterval(rotateLaunchdLogs, Number(process.env.WA_LAUNCHD_LOG_ROTATE_MS || 60 * 60 * 1000))
+  servicePaused = pauseExpiry() > 0
+  if (servicePaused) daemonState = 'PAUSED'
   // Rebuild file index every 5 minutes
   setInterval(() => {
     buildFileIndex()
@@ -2585,7 +2783,7 @@ function startPeriodicTasks() {
 
   // Save state every minute
   setInterval(() => {
-    saveState()
+    try { saveState() } catch (err) { logger.warn({ errorClass: err?.name || 'Error' }, 'Could not save daemon state') }
   }, 60 * 1000)
 
   // Persist messageStore to disk every 30s. This is what makes getMessage
@@ -2603,7 +2801,29 @@ function startPeriodicTasks() {
   setInterval(() => {
     if (heartbeatWriting) return
     heartbeatWriting = true
-    if (!signalSince) { signalSince = new Date().toISOString(); saveState() }
+    const pauseActive = pauseExpiry() > 0
+    if (pauseActive !== servicePaused) {
+      servicePaused = pauseActive
+      if (servicePaused) {
+        daemonState = 'PAUSED'
+      } else if (loggedOutDormant) {
+        daemonState = 'LOGGED_OUT'
+      } else {
+        daemonState = DAEMON_STATE.STARTING
+        connect().catch(err => logger.error({ errorClass: err?.name || 'Error' }, 'Connect after pause failed'))
+      }
+    }
+    if (loggedOutDormant && !matchingLoggedOutMarker() && !servicePaused) {
+      loggedOutDormant = false
+      daemonState = DAEMON_STATE.STARTING
+      disconnectedSince = null
+      logger.info('Credentials changed after logout; attempting connection')
+      connect().catch(err => logger.error({ errorClass: err?.name || 'Error' }, 'Connect after re-pair failed'))
+    }
+    if (!signalSince) {
+      signalSince = new Date().toISOString()
+      try { saveState() } catch (err) { logger.warn({ errorClass: err?.name || 'Error' }, 'Could not save health observation start') }
+    }
     pruneRings()
     _recomputeDaemonState('health.pulse')
     if (typeof maybeRepairPreKeys === 'function') {
@@ -2743,10 +2963,17 @@ function isBaileysRequestRejection(err) {
 // ── Main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
+  cleanupOrphanHeartbeatTemps()
   acquireLock()
   loadState()
+  beginProcessRun()
   loadMessageStore()
   buildFileIndex()
+
+  servicePaused = pauseExpiry() > 0
+  loggedOutDormant = matchingLoggedOutMarker()
+  if (servicePaused) daemonState = 'PAUSED'
+  else if (loggedOutDormant) daemonState = 'LOGGED_OUT'
 
   const ipcServer = startIPC()
   startPeriodicTasks()
@@ -2755,6 +2982,7 @@ async function main() {
   const shutdown = async (signal) => {
     if (shuttingDown) process.exit(0)
     shuttingDown = true
+    finishProcessRun(true, pauseExpiry() > 0 ? 'pause' : signal)
     logger.info(`${signal} received, shutting down...`)
     offlineGuard?.close()
     for (const entry of retiringSockets.values()) entry.guard?.flush()
@@ -2778,17 +3006,20 @@ async function main() {
       return
     }
     logger.fatal({ err }, 'Unhandled rejection')
+    finishProcessRun(false, 'unhandled_rejection')
     releaseLock()
     process.exit(1)
   })
 
-  await connect()
+  if (!servicePaused && !loggedOutDormant) await connect()
+  else if (loggedOutDormant) logger.warn('Logged-out state remains visible; waiting for credentials to change after phone re-pairing')
   logger.info({ pid: process.pid }, 'Daemon started')
 }
 
 if (process.env.WA_DAEMON_IMPORT_ONLY !== '1') {
   main().catch((err) => {
     logger.fatal({ err }, 'Fatal error')
+    finishProcessRun(false, 'fatal_error')
     releaseLock()
     process.exit(1)
   })

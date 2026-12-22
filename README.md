@@ -98,7 +98,7 @@ Everything in `wa-fix.py` and `wa-watchdog.sh` is built around not repeating tha
 
 - macOS (uses `launchd` for process supervision)
 - Node.js 18+ (`brew install node` if missing)
-- Python 3.10+ (ships with macOS, or `brew install python`)
+- Python 3.9+ (the macOS `python3` is sufficient; no third-party Python packages)
 - An Obsidian-style vault directory (the connector creates `⚙️ Meta/whatsapp-inbox/` inside it)
 - Your phone with WhatsApp installed (for the initial QR pairing)
 - ~80 MB free disk for npm dependencies
@@ -290,11 +290,19 @@ WA="<vault>/connectors/whatsapp"
 python3 "$WA/wa-fix.py" doctor          # read-only diagnostic
 python3 "$WA/wa-fix.py" doctor --json   # verdict + escalate, for tooling
 python3 "$WA/wa-fix.py" fix             # diagnose, then auto-repair what it can
+python3 "$WA/wa-fix.py" pause           # intentional stop for one hour
+python3 "$WA/wa-fix.py" pause --hours 4 # pause for 1–24 hours
+python3 "$WA/wa-fix.py" resume          # clear the pause and start now
 python3 "$WA/wa-fix.py" repair          # full re-pair — needs your phone, ~6 min
 python3 "$WA/wa-fix.py" version
 
 bash "$WA/wa-watchdog.sh" --test-alert  # prove your alert channel works
 ```
+
+`pause` unloads this install's verified daemon job. The watchdog stays loaded but
+idle, and starts the daemon again when the pause expires; `resume` starts it
+immediately. Outside a pause, the watchdog and the daemon bring each other back
+if one of their launchd jobs is unloaded.
 
 Exit codes: `0` healthy · `1` degraded, auto-fixable · `2` needs your phone ·
 `3` aborted · `4` hard error.

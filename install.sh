@@ -445,6 +445,10 @@ baileys_store.json
 .daemon_state.json
 .daemon.lock
 .daemon_heartbeat
+.daemon_heartbeat.tmp-*
+.wa-paused
+.wa-logged-out
+.wa-logged-out-alerted
 .run/
 .pair/
 .wa-health.jsonl

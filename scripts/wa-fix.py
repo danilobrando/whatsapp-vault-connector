@@ -153,6 +153,77 @@ def _label_refusal() -> str | None:
             f"'{DAEMON_LABEL}'.{where}{advice}")
 HEARTBEAT_FILE = SCRIPT_DIR / ".daemon_heartbeat"
 AUDIT_FILE = SCRIPT_DIR / "audit.jsonl"
+PAUSE_FILE = SCRIPT_DIR / ".wa-paused"
+UPDATE_LOCK_DIR = SCRIPT_DIR / ".update-lock"
+
+
+def _watchdog_label_verified() -> bool:
+    return _FOUND_WATCHDOG is not None
+
+
+def _pause_until() -> int | None:
+    """Return a valid future pause expiry. A corrupt or unreadable file is not a pause."""
+    try:
+        expiry = int(PAUSE_FILE.read_text(encoding="ascii").strip())
+        return expiry if expiry > int(time.time()) else None
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def _live_update_lock() -> bool:
+    """The updater's existing mkdir lock is owned by the recorded live PID."""
+    try:
+        info = UPDATE_LOCK_DIR.stat()
+    except OSError:
+        return False
+    try: pid = int((UPDATE_LOCK_DIR / "owner-pid").read_text().strip())
+    except (OSError, ValueError): pid = 0
+    try: started = float((UPDATE_LOCK_DIR / "started-at").read_text().strip())
+    except (OSError, ValueError): started = info.st_mtime
+    age = time.time() - started
+    if age > 2 * 60 * 60:
+        return False
+    if pid <= 0:
+        return age < 5
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _launchctl_loaded(label: str, verified: bool) -> bool:
+    if not verified:
+        return False
+    try:
+        out = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                             capture_output=True, text=True, timeout=5)
+        return out.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _bootstrap_job(label: str, plist: Path, verified: bool, during_pause: bool = False) -> tuple[bool, str]:
+    if not verified or not plist.is_file():
+        return False, "The job plist is not verified as belonging to this install."
+    if not during_pause and _pause_until() is not None:
+        return False, "Connector is intentionally paused; run wa-fix.py resume first."
+    if _live_update_lock():
+        return True, "Skipped launchctl while this install's update transaction is active."
+    if _launchctl_loaded(label, verified):
+        return True, f"Job {label} is already loaded."
+    try:
+        subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist)],
+                       capture_output=True, text=True, timeout=10, check=True)
+        return True, f"Loaded {label} from this install's plist."
+    except subprocess.CalledProcessError as e:
+        if _launchctl_loaded(label, verified):
+            return True, f"Job {label} is loaded."
+        return False, f"launchctl bootstrap failed: {e.stderr or e.stdout or e}"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"launchctl bootstrap error: {e}"
 
 def _sensitive_paths() -> list[Path]:
     """Everything holding secrets or message content, not just baileys_auth/.
@@ -194,8 +265,6 @@ SOCKET_PATH = next((p for p in _SOCKET_CANDIDATES if p and p.exists()),
                    SCRIPT_DIR / ".run" / "daemon.sock")
 AUTH_DIR = SCRIPT_DIR / "baileys_auth"
 LOG_FILE = SCRIPT_DIR / "logs" / "daemon.log"
-STDERR_FILE = SCRIPT_DIR / "logs" / "daemon-stderr.log"
-STDOUT_FILE = SCRIPT_DIR / "logs" / "daemon-stdout.log"
 MSGSTORE_FILE = SCRIPT_DIR / ".message_store.json"
 
 HEARTBEAT_STALE_SECONDS = 60   # 6× the new 10s heartbeat interval (was 90s for 30s interval)
@@ -208,10 +277,29 @@ CONNECTED_GRACE_SECONDS = 60   # daemon may be reconnecting; tolerate brief disc
 # ---------------------------------------------------------------------------
 
 LOG_PATH = SCRIPT_DIR / "wa-fix.log.jsonl"
+LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _cap_wa_fix_log() -> None:
+    """Keep the newest log tail under the cap without making logging fatal."""
+    try:
+        size = LOG_PATH.stat().st_size
+        if size <= LOG_MAX_BYTES:
+            return
+        with LOG_PATH.open("rb") as stream:
+            stream.seek(-4 * 1024 * 1024, os.SEEK_END)
+            tail = stream.read()
+        boundary = tail.find(b"\n")
+        if boundary >= 0:
+            tail = tail[boundary + 1:]
+        LOG_PATH.write_bytes(tail)
+    except OSError:
+        pass
 
 
 def _log_event(command: str, status: str, **fields) -> None:
     try:
+        _cap_wa_fix_log()
         event = {
             "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
             "command": command,
@@ -221,6 +309,7 @@ def _log_event(command: str, status: str, **fields) -> None:
         }
         with LOG_PATH.open("a", encoding="utf-8") as f:
             f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        _cap_wa_fix_log()
     except OSError:
         pass
 
@@ -415,62 +504,6 @@ def _ipc_status(timeout: float = 5.0) -> dict | None:
         return None
 
 
-def _daemon_start_time(pid: int | None) -> float | None:
-    """Return the daemon's process start time as a Unix timestamp, or None.
-    Used to scope the decrypt-failure scan to the CURRENT daemon run only —
-    pre-restart errors in old log files are not actionable.
-    """
-    if pid is None:
-        return None
-    try:
-        out = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "lstart="],
-            capture_output=True, text=True, timeout=5,
-        )
-        if out.returncode != 0:
-            return None
-        # macOS lstart format: "Thu May 21 14:30:45 2026"
-        from datetime import datetime as _dt
-        return _dt.strptime(out.stdout.strip(), "%a %b %d %H:%M:%S %Y").timestamp()
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-
-
-def _count_recent_decrypt_failures(daemon_start: float | None) -> tuple[int, bool]:
-    """Scan stderr + stdout for Signal Protocol decryption failures (Bad MAC,
-    PreKeyError, Failed to decrypt). These indicate that local session keys
-    in baileys_auth/ have drifted out of sync with the user's phone.
-
-    Only counts errors from log files whose mtime is AFTER the current daemon
-    started — otherwise stale logs from the previous (broken) daemon poison
-    the diagnosis after a successful re-pair.
-
-    Returns (count, scoped_to_current_run).
-    """
-    patterns = ("Bad MAC", "Failed to decrypt", "PreKeyError", "Invalid PreKey ID")
-    count = 0
-    scoped = False
-    for path in (STDERR_FILE, STDOUT_FILE):
-        if not path.is_file():
-            continue
-        try:
-            mtime = path.stat().st_mtime
-            # Skip logs that haven't been touched since the daemon started
-            if daemon_start is not None and mtime < daemon_start:
-                continue
-            scoped = True
-            size = path.stat().st_size
-            with path.open("rb") as f:
-                if size > 500_000:
-                    f.seek(-500_000, os.SEEK_END)
-                buf = f.read().decode("utf-8", errors="replace")
-            for p in patterns:
-                count += buf.count(p)
-        except OSError:
-            continue
-    return count, scoped
-
-
 def _count_recent_disconnects(window_seconds: int = 3600) -> int:
     """Count ALL Connection-closed events in the last N seconds, regardless of
     the disconnect code. Pre-0.2.0 this was scoped to code:408 (server timeout)
@@ -538,26 +571,145 @@ def _daemon_code_identity() -> tuple[str | None, str | None]:
 # ---------------------------------------------------------------------------
 
 def _fix_kickstart_daemon() -> tuple[bool, str]:
-    """Force launchd to restart the daemon. Idempotent."""
+    """Load this install's daemon job if needed, otherwise restart it."""
     refusal = _label_refusal()
     if refusal:
         return False, refusal
+    if _pause_until() is not None:
+        return False, "Connector is intentionally paused; run wa-fix.py resume first."
+    if _live_update_lock():
+        return True, "Skipped launchctl while this install's update transaction is active."
     try:
         uid = os.getuid()
-        subprocess.run(
-            ["launchctl", "kickstart", "-k", f"gui/{uid}/{DAEMON_LABEL}"],
-            capture_output=True, text=True, timeout=10, check=True,
-        )
+        if not _launchctl_loaded(DAEMON_LABEL, DAEMON_LABEL_VERIFIED):
+            running_pid = _daemon_pid()
+            if running_pid is not None:
+                # A manually started daemon cannot be adopted by launchd. Stop
+                # only the process already verified as this install's, then
+                # let bootstrap bring it back under the job's supervision.
+                try: os.kill(running_pid, 15)
+                except ProcessLookupError: pass
+                except OSError as e: return False, f"Cannot stop this install's untracked daemon: {e}"
+                for _ in range(10):
+                    time.sleep(1)
+                    if _daemon_pid() != running_pid:
+                        break
+                if _daemon_pid() == running_pid:
+                    return False, "This install's daemon did not stop for launchd recovery."
+            ok, message = _bootstrap_job(DAEMON_LABEL, LAUNCHD_PLIST, DAEMON_LABEL_VERIFIED)
+            if not ok:
+                return False, message
+        else:
+            subprocess.run(
+                ["launchctl", "kickstart", "-k", f"gui/{uid}/{DAEMON_LABEL}"],
+                capture_output=True, text=True, timeout=10, check=True,
+            )
         # Give it a moment to come up
         for _ in range(30):
             time.sleep(1)
-            if _daemon_pid() is not None:
-                return True, f"Daemon restarted via launchctl (PID {_daemon_pid()})."
+            pid = _daemon_pid()
+            if pid is not None:
+                return True, f"Daemon is running via launchd (PID {pid})."
         return False, "launchctl kickstart returned but daemon did not appear in 30s."
     except subprocess.CalledProcessError as e:
         return False, f"launchctl kickstart failed: {e.stderr or e.stdout or e}"
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, f"launchctl kickstart error: {e}"
+
+
+def _fix_load_watchdog() -> tuple[bool, str]:
+    # Also during a pause: the watchdog is what starts the daemon again when the
+    # pause expires, and it takes no launchctl action before that.
+    return _bootstrap_job(WATCHDOG_LABEL, WATCHDOG_PLIST, _watchdog_label_verified(), during_pause=True)
+
+
+def cmd_ensure_watchdog(args) -> int:
+    """The daemon runs this periodically, so each job can bring the other back."""
+    if not _watchdog_label_verified():
+        return 0
+    if _launchctl_loaded(WATCHDOG_LABEL, True):
+        return 0
+    ok, detail = _fix_load_watchdog()
+    _log_event("ensure-watchdog", "ok" if ok else "failed", detail=detail)
+    return 0 if ok else 1
+
+
+def cmd_pause(args) -> int:
+    hours = int(getattr(args, "hours", 1))
+    if hours < 1 or hours > 24:
+        print("--hours must be between 1 and 24.", file=sys.stderr)
+        return 2
+    if _live_update_lock():
+        print("Cannot pause while this install's update transaction is active.", file=sys.stderr)
+        return 1
+    if not DAEMON_LABEL_VERIFIED and not _watchdog_label_verified():
+        print(_label_refusal() or "No launchd jobs verified as belonging to this install.", file=sys.stderr)
+        return 1
+    expiry = int(time.time()) + hours * 3600
+    tmp = PAUSE_FILE.with_name(PAUSE_FILE.name + f".tmp-{os.getpid()}")
+    try:
+        tmp.write_text(f"{expiry}\n", encoding="ascii")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, PAUSE_FILE)
+    except OSError as e:
+        try: tmp.unlink()
+        except OSError: pass
+        print(f"Cannot write pause marker: {e}", file=sys.stderr)
+        return 1
+
+    failed: list[str] = []
+    # Only the daemon is unloaded. The watchdog stays, idle, because it is what
+    # starts the daemon again when the pause expires.
+    if DAEMON_LABEL_VERIFIED and LAUNCHD_PLIST.is_file() and _launchctl_loaded(DAEMON_LABEL, True):
+        try:
+            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{DAEMON_LABEL}"],
+                           capture_output=True, text=True, timeout=10, check=True)
+        except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            failed.append(DAEMON_LABEL)
+    ok, detail = _fix_load_watchdog()
+    if not ok:
+        print(f"Warning: the watchdog is not loaded, so run resume yourself: {detail}", file=sys.stderr)
+    if failed:
+        print(f"Pause is recorded until {expiry}, but could not unload: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    print(f"Connector paused until {datetime.fromtimestamp(expiry).astimezone().isoformat(timespec='minutes')}.")
+    return 0
+
+
+def cmd_resume(args) -> int:
+    if _live_update_lock():
+        print("Cannot resume while this install's update transaction is active.", file=sys.stderr)
+        return 1
+    if not DAEMON_LABEL_VERIFIED and not _watchdog_label_verified():
+        print(_label_refusal() or "No launchd jobs verified as belonging to this install.", file=sys.stderr)
+        return 1
+    try:
+        PAUSE_FILE.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"Cannot clear pause marker: {e}", file=sys.stderr)
+        return 1
+    failures = []
+    for label, plist, verified in (
+        (DAEMON_LABEL, LAUNCHD_PLIST, DAEMON_LABEL_VERIFIED),
+        (WATCHDOG_LABEL, WATCHDOG_PLIST, _watchdog_label_verified()),
+    ):
+        if not verified or not plist.is_file():
+            continue
+        ok, detail = _bootstrap_job(label, plist, verified)
+        if not ok:
+            failures.append(f"{label}: {detail}")
+    if DAEMON_LABEL_VERIFIED:
+        for _ in range(30):
+            if _daemon_pid() is not None:
+                break
+            time.sleep(1)
+        else:
+            failures.append("daemon did not appear in 30s")
+    if failures:
+        print("Resume incomplete: " + "; ".join(failures), file=sys.stderr)
+        return 1
+    print("Connector resumed.")
+    return 0
 
 
 def _fix_remove_stale_lock() -> tuple[bool, str]:
@@ -848,6 +1000,12 @@ def _check_inbound_freshness(hb: dict | None) -> CheckResult:
 def run_checks() -> list[CheckResult]:
     PASS, WARN, FAIL, UNKNOWN = "PASS", "WARN", "FAIL", "UNKNOWN"
     results: list[CheckResult] = []
+    paused_until = _pause_until()
+
+    if paused_until is not None:
+        results.append(CheckResult(
+            WARN, "service-pause",
+            f"Connector intentionally paused until {datetime.fromtimestamp(paused_until).astimezone().isoformat(timespec='minutes')}; run wa-fix.py resume to start it."))
 
     # 0. Inbound silence and diversity are notices only. See _check_inbound_freshness.
     _hb_for_inbound, _ = _read_heartbeat()
@@ -877,6 +1035,34 @@ def run_checks() -> list[CheckResult]:
     else:
         results.append(CheckResult(PASS, "launchd-plist", f"{LAUNCHD_PLIST.name} present"))
 
+    if paused_until is not None:
+        results.append(CheckResult(WARN, "daemon-job", "intentionally unloaded during the active pause"))
+    elif DAEMON_LABEL_VERIFIED:
+        if _launchctl_loaded(DAEMON_LABEL, True):
+            results.append(CheckResult(PASS, "daemon-job", "loaded"))
+        else:
+            results.append(CheckResult(
+                FAIL, "daemon-job", "this install's daemon plist exists but its launchd job is not loaded.",
+                fix_auto=_fix_kickstart_daemon,
+                fix_manual=[f"launchctl bootstrap gui/{os.getuid()} '{LAUNCHD_PLIST}'"]))
+    else:
+        results.append(CheckResult(UNKNOWN, "daemon-job", "daemon job ownership could not be verified; no launchctl action taken."))
+
+    # 1b. A verified watchdog can be restored by fix after launchd bootout.
+    if _FOUND_WATCHDOG is not None:
+        if _launchctl_loaded(WATCHDOG_LABEL, True):
+            results.append(CheckResult(PASS, "watchdog-job", "loaded"))
+        else:
+            results.append(CheckResult(
+                FAIL, "watchdog-job", "this install's watchdog plist exists but its launchd job is not loaded.",
+                fix_auto=_fix_load_watchdog,
+                fix_manual=[f"launchctl bootstrap gui/{os.getuid()} '{WATCHDOG_PLIST}'"]))
+    elif WATCHDOG_PLIST.is_file():
+        results.append(CheckResult(WARN, "watchdog-job",
+                                   "watchdog plist ownership could not be verified; no launchctl action taken."))
+    else:
+        results.append(CheckResult(UNKNOWN, "watchdog-job", "this install's watchdog plist was not found."))
+
     # 2. Auth dir
     if not AUTH_DIR.is_dir():
         results.append(CheckResult(
@@ -904,6 +1090,8 @@ def run_checks() -> list[CheckResult]:
             "belong to this install (lsof gave no working directory). Not restarting.",
             fix_manual=[f"Check by hand: /usr/sbin/lsof -a -p <PID> -d cwd  (this install: {SCRIPT_DIR})"],
         ))
+    elif pid is None and paused_until is not None:
+        results.append(CheckResult(WARN, "daemon-process", "intentionally stopped during the active pause"))
     elif pid is None:
         results.append(CheckResult(
             FAIL, "daemon-process",
@@ -960,7 +1148,9 @@ def run_checks() -> list[CheckResult]:
     # event loop, not a dead daemon. The old FAIL-at-90s threshold triggered
     # unnecessary restarts on top of an already-healthy process.
     hb, age = _read_heartbeat()
-    if hb is None:
+    if paused_until is not None:
+        results.append(CheckResult(WARN, "heartbeat", "not monitored while the connector is intentionally paused"))
+    elif hb is None:
         results.append(CheckResult(
             WARN, "heartbeat",
             "No heartbeat file yet. If daemon just started, this clears in ~10s.",
@@ -981,11 +1171,30 @@ def run_checks() -> list[CheckResult]:
     else:
         results.append(CheckResult(PASS, "heartbeat", f"fresh ({age}s old)"))
 
+    if hb is None or "crashes24h" not in hb:
+        results.append(CheckResult(UNKNOWN, "crash-loop", "daemon does not publish process crash history yet."))
+    else:
+        crashes_1h = int(hb.get("crashes1h", 0) or 0)
+        crashes_24h = int(hb.get("crashes24h", 0) or 0)
+        starts_24h = int(hb.get("starts24h", 0) or 0)
+        if crashes_1h >= 6:
+            results.append(CheckResult(FAIL, "crash-loop",
+                                       f"{crashes_1h} unexpected daemon exits in the last hour ({crashes_24h} in 24h; {starts_24h} starts)."))
+        elif crashes_1h >= 3:
+            results.append(CheckResult(WARN, "crash-loop",
+                                       f"{crashes_1h} unexpected daemon exits in the last hour ({crashes_24h} in 24h; {starts_24h} starts)."))
+        else:
+            results.append(CheckResult(PASS, "crash-loop",
+                                       f"{crashes_24h} unexpected daemon exits in 24h; {starts_24h} starts."))
+
     # 6. Connection state (from heartbeat). Trust this only when heartbeat
     # is fresh — a stale heartbeat may report connected=true from a previous
     # daemon run that no longer exists.
     if hb is not None and age is not None and age <= HEARTBEAT_STALE_SECONDS:
-        if hb.get("connected"):
+        if hb.get("state") == "LOGGED_OUT":
+            results.append(CheckResult(WARN, "wa-connection",
+                                       "WhatsApp logged this device out. Re-pairing needs the phone; credentials were kept."))
+        elif hb.get("connected"):
             results.append(CheckResult(PASS, "wa-connection", "daemon reports connected=true"))
         else:
             results.append(CheckResult(
@@ -1033,13 +1242,7 @@ def run_checks() -> list[CheckResult]:
     else:
         results.append(CheckResult(PASS, "logs-dir", "logs/ present"))
 
-    # 10. Session-key health (CRITICAL: if these fail, daemon receives data
-    # but can't decrypt anything — vault gets no new messages even though
-    # the daemon reports "connected: true". Only fix is re-pair.)
-    # Scope to the CURRENT daemon's logs only, so a clean re-pair clears
-    # the check immediately even if old log files still exist on disk.
-    daemon_start = _daemon_start_time(pid)
-    # 10. Signal session health, read from the daemon's in-process counter.
+    # 10. Signal session health comes from the daemon's in-process counter.
     #
     # This used to grep the stderr log. That was wrong twice over: the log path
     # did not exist (see run-daemon.sh), and grep counts stack-trace lines, so
@@ -1401,6 +1604,9 @@ def cmd_fix(args) -> int:
     auto_fixed_names: list[str] = []
     manual_names: list[str] = []
     for i, issue in enumerate(issues, 1):
+        if "daemon-job" in auto_fixed_names and issue.fix_auto is _fix_kickstart_daemon:
+            out(f"[{i}/{len(issues)}] {issue.name}\n    Skipped: daemon-job recovery already ran; re-verification follows.\n")
+            continue
         out(f"[{i}/{len(issues)}] {issue.name}")
         out(f"    Problem: {issue.detail}")
         if issue.fix_auto is not None:
@@ -1883,6 +2089,13 @@ def main() -> int:
     p_fix.add_argument("--quiet", action="store_true",
                        help="Suppress normal output; one-line stderr summary only.")
     p_fix.set_defaults(func=cmd_fix)
+    p_pause = sub.add_parser("pause", help="Stop this install's daemon temporarily")
+    p_pause.add_argument("--hours", type=int, default=1, help="Pause duration from 1 to 24 hours (default: 1)")
+    p_pause.set_defaults(func=cmd_pause)
+    p_resume = sub.add_parser("resume", help="Clear an intentional pause and load this install's jobs")
+    p_resume.set_defaults(func=cmd_resume)
+    p_ensure = sub.add_parser("ensure-watchdog", help="Load this install's watchdog job if it is not loaded")
+    p_ensure.set_defaults(func=cmd_ensure_watchdog)
     p_secure = sub.add_parser("secure-secrets", help="Normalize and verify connector secret permissions")
     p_secure.set_defaults(func=cmd_secure_secrets)
     p_rep = sub.add_parser("repair", help="Full re-pair flow (QR scan + Signal session reset)")
