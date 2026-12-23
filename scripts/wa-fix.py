@@ -37,6 +37,8 @@ import fcntl
 import json
 import os
 import re
+import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -160,7 +162,8 @@ UPDATE_LOCK_DIR = SCRIPT_DIR / ".update-lock"
 FIX_LOCK_FILE = SCRIPT_DIR / ".wa-fix.lock"          # one repair at a time
 FIX_OK_FILE = SCRIPT_DIR / ".wa-fix-ok"              # last clean `fix`
 RESTART_STAMP_FILE = SCRIPT_DIR / ".wa-restart-last" # shared with wa-watchdog.sh
-IPC_FAILING_FILE = SCRIPT_DIR / ".wa-ipc-failing"    # "<daemon pid> <first failure epoch>"
+IPC_FAILING_FILE = SCRIPT_DIR / ".wa-ipc-failing"    # "<daemon pid> <first failure> <last failure> <count>"
+LOGGED_OUT_ALERTED_FILE = SCRIPT_DIR / ".wa-logged-out-alerted"
 RESTART_GRACE_SECONDS = 180  # a loaded Mac takes minutes to load the message store
 FIX_OK_TTL_SECONDS = 60
 
@@ -484,16 +487,20 @@ def _sync_identity(pid: int) -> str:
     return NOT_OURS
 
 
-def _sync_process_running() -> bool:
+def _own_sync_pids() -> list[int]:
     try:
         out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "sync.mjs"],
                              capture_output=True, text=True, timeout=5)
         if out.returncode != 0:
-            return False
+            return []
         candidates = [int(x) for x in out.stdout.split()]
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        return False
-    return any(_sync_identity(pid) == OURS for pid in candidates)
+        return []
+    return [pid for pid in candidates if _sync_identity(pid) == OURS]
+
+
+def _sync_process_running() -> bool:
+    return bool(_own_sync_pids())
 
 
 def _runs_daemon_mjs(pid: int) -> bool:
@@ -748,30 +755,38 @@ def _live_daemon_pid() -> int | None:
         return None
 
 
-def _ipc_failing_for(pid: int | None, failing: bool) -> float:
-    """Seconds this daemon has failed every IPC probe; a good probe clears it."""
-    if not failing:
-        try: IPC_FAILING_FILE.unlink()
-        except OSError: pass
-        return 0.0
-    now = time.time()
+IPC_FAILURE_GAP_SECONDS = 300  # failures further apart are separate incidents
+IPC_FAILURES_NEEDED = 3
+
+
+def _read_ipc_failures(pid: int | None) -> tuple[float, float, int] | None:
+    """(first, last, count) of this daemon's current run of failures, or None."""
     try:
-        old_pid, since = IPC_FAILING_FILE.read_text().split()
-        if int(old_pid) == (pid or 0) and 0 <= now - float(since) <= 24 * 3600:
-            return now - float(since)
+        old_pid, first, last, count = IPC_FAILING_FILE.read_text().split()
+        first_f, last_f = float(first), float(last)
+        if int(old_pid) == (pid or 0) and first_f <= last_f and 0 <= time.time() - last_f <= IPC_FAILURE_GAP_SECONDS:
+            return first_f, last_f, int(count)
     except (OSError, ValueError):
         pass
-    try: IPC_FAILING_FILE.write_text(f"{pid or 0} {now}\n")
+    return None
+
+
+def _note_ipc_probe(pid: int | None, ok: bool) -> bool:
+    """Record a probe. True when the failures are many, recent and lasting."""
+    if ok:
+        try: IPC_FAILING_FILE.unlink()
+        except OSError: pass
+        return False
+    now = time.time()
+    first, _, count = _read_ipc_failures(pid) or (now, now, 0)
+    try: IPC_FAILING_FILE.write_text(f"{pid or 0} {first} {now} {count + 1}\n")
     except OSError: pass
-    return 0.0
+    return _ipc_stuck(pid)
 
 
 def _ipc_stuck(pid: int | None) -> bool:
-    try:
-        old_pid, since = IPC_FAILING_FILE.read_text().split()
-        return int(old_pid) == (pid or 0) and time.time() - float(since) >= RESTART_GRACE_SECONDS
-    except (OSError, ValueError):
-        return False
+    run = _read_ipc_failures(pid)
+    return run is not None and run[2] >= IPC_FAILURES_NEEDED and run[1] - run[0] >= RESTART_GRACE_SECONDS
 
 
 def _restart_age() -> float | None:
@@ -823,8 +838,14 @@ def _fix_kickstart_daemon() -> tuple[bool, str]:
                 return False, message
         else:
             live = _live_daemon_pid()
-            if live is not None and not _ipc_stuck(live):
-                return False, f"The daemon shows life (PID {live}, fresh heartbeat); leaving it alone."
+            if live is not None:
+                if not _ipc_stuck(live):
+                    return False, f"The daemon shows life (PID {live}, fresh heartbeat); leaving it alone."
+                for _ in range(3):
+                    if (_ipc_status() or {}).get("ok"):
+                        _note_ipc_probe(live, True)
+                        return False, f"The daemon (PID {live}) answers again; leaving it alone."
+                    time.sleep(2)
             restarted = _restart_age()
             if restarted is not None and restarted < RESTART_GRACE_SECONDS:
                 return False, f"The daemon was started {int(restarted)}s ago; giving it time to come up."
@@ -832,6 +853,13 @@ def _fix_kickstart_daemon() -> tuple[bool, str]:
             started = _daemon_start_time(running_pid)
             if started is not None and 0 <= time.time() - started < RESTART_GRACE_SECONDS:
                 return False, f"The daemon (PID {running_pid}) is still starting; giving it time to come up."
+            if running_pid is not None and live is None:
+                # Right after the Mac wakes, the heartbeat on disk is as old as
+                # the sleep. A working daemon writes a new one within seconds.
+                for _ in range(15):
+                    if _live_daemon_pid() is not None:
+                        return False, f"The heartbeat of PID {running_pid} resumed; leaving it alone."
+                    time.sleep(2)
             try: RESTART_STAMP_FILE.touch()
             except OSError: pass
             # -k kills a running job. Without it launchctl starts a stopped job
@@ -1489,9 +1517,9 @@ def run_checks() -> list[CheckResult]:
     if SOCKET_PATH.exists():
         status = _ipc_status()
         if status and status.get("ok"):
-            _ipc_failing_for(pid, False)
+            _note_ipc_probe(pid, True)
             results.append(CheckResult(PASS, "ipc", "socket responds to status query"))
-        elif status is None and _ipc_failing_for(pid, True) < RESTART_GRACE_SECONDS:
+        elif status is None and not _note_ipc_probe(pid, False):
             results.append(CheckResult(
                 WARN, "ipc", "Socket did not answer this time; a restart needs three minutes of failures."))
         elif status is None:
@@ -1501,7 +1529,7 @@ def run_checks() -> list[CheckResult]:
                 fix_auto=_fix_kickstart_daemon,
             ))
     else:
-        if pid is not None and _ipc_failing_for(pid, True) < RESTART_GRACE_SECONDS:
+        if pid is not None and not _note_ipc_probe(pid, False):
             results.append(CheckResult(
                 WARN, "ipc", "Daemon is running but its socket is not there yet (it may be starting)."))
         elif pid is not None:
@@ -2240,7 +2268,122 @@ def cmd_repair(args) -> int:
         _release_update_lock()
 
 
+def _registered_creds() -> bool:
+    try:
+        me = json.loads((AUTH_DIR / "creds.json").read_text(encoding="utf-8")).get("me") or {}
+        return bool(str(me.get("id") or "").strip())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _stop_process(pid: int, still_ours, seconds: int = 15) -> bool:
+    """SIGTERM, then SIGKILL, a process that still_ours() keeps confirming."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try: os.kill(pid, sig)
+        except ProcessLookupError: return True
+        except OSError: return False
+        for _ in range(seconds):
+            if not still_ours():
+                return True
+            time.sleep(1)
+    return not still_ours()
+
+
+def _daemon_held_down() -> bool:
+    """Unload the job and stop the daemon; True when neither is left.
+
+    A watchdog run that began just before repair took the lock can load the job
+    again, so repair calls this right before each step that needs it down.
+    """
+    for _ in range(3):
+        pid = _daemon_pid()
+        if pid is None and _launchctl_status(DAEMON_LABEL, DAEMON_LABEL_VERIFIED) is not True:
+            return True
+        try:
+            subprocess.run(["launchctl", "unload", str(LAUNCHD_PLIST)], capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        pid = _daemon_pid()
+        if pid is not None:
+            _stop_process(pid, lambda: _daemon_pid() == pid)
+    return _daemon_pid() is None and _launchctl_status(DAEMON_LABEL, DAEMON_LABEL_VERIFIED) is not True
+
+
+def _whatsapp_reachable() -> bool:
+    try:
+        out = subprocess.run(["curl", "-L", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+                              "--connect-timeout", "10", "--max-time", "20", "https://web.whatsapp.com/"],
+                             capture_output=True, text=True, timeout=25)
+        return out.stdout.strip() not in ("", "000")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _finish_repair(state: dict) -> None:
+    """Whatever ended repair: no orphan sync.mjs, a usable session, a daemon."""
+    sync_proc = state.get("sync")
+    if sync_proc is not None and sync_proc.poll() is None:
+        sync_proc.terminate()
+        try:
+            sync_proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            sync_proc.kill()
+            sync_proc.wait(timeout=10)
+    if not state.get("down") or state.get("loaded"):
+        return
+    backup = state.get("backup")
+    if state.get("wiped") and not _registered_creds() and backup is not None and backup.is_dir():
+        try:
+            if AUTH_DIR.is_dir():
+                shutil.rmtree(AUTH_DIR)
+            backup.rename(AUTH_DIR)
+            print("      The previous session was put back; nothing was lost.")
+        except OSError as e:
+            print(f"      Could not put the previous session back: {e}")
+            print(f"      Do it by hand: rm -rf baileys_auth && mv {backup.name} baileys_auth")
+    if not _registered_creds():
+        return  # nothing to connect with: the watchdog and doctor ask for repair
+    _release_update_lock()
+    try:
+        subprocess.run(["launchctl", "load", str(LAUNCHD_PLIST)], capture_output=True, timeout=15)
+        print("      Daemon started again.")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"      Could not start the daemon ({e}); the watchdog will.")
+
+
 def _cmd_repair_locked(args) -> int:
+    state: dict = {}
+
+    def interrupt(_signum, _frame):
+        raise KeyboardInterrupt
+
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try: previous[sig] = signal.signal(sig, interrupt)
+        except (OSError, ValueError): pass
+    try:
+        return _repair_steps(args, state)
+    except KeyboardInterrupt:
+        print("\nRepair interrupted.")
+        return 130
+    finally:
+        # A second Ctrl-C must not cut the cleanup short.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try: previous.setdefault(sig, signal.signal(sig, signal.SIG_IGN))
+            except (OSError, ValueError): pass
+        try:
+            _finish_repair(state)
+        finally:
+            for sig, handler in previous.items():
+                try: signal.signal(sig, handler)
+                except (OSError, TypeError, ValueError): pass
+
+
+def _repair_steps(args, state: dict) -> int:
+    if not _whatsapp_reachable():
+        print("WhatsApp is not reachable from this Mac right now, so no QR could appear.")
+        print("Nothing was changed. Check the internet connection and run repair again.")
+        return 2
     _ensure_pair_dir()
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_dir = SCRIPT_DIR / f"baileys_auth_pre_repair_{ts}"
@@ -2269,22 +2412,21 @@ def _cmd_repair_locked(args) -> int:
     else:
         print("      No auth dir to back up (first-time pairing).")
 
-    # 2. Stop daemon
+    # 2. Stop daemon, and any sync.mjs an interrupted repair left behind: two of
+    # them would write the same credentials and QR file.
     print("[2/7] Stopping daemon...")
-    try:
-        subprocess.run(["launchctl", "unload", str(LAUNCHD_PLIST)],
-                      capture_output=True, timeout=15)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        pass
-    # Belt-and-suspenders: kill any lingering daemon.mjs
-    pid = _daemon_pid()
-    if pid is not None:
-        try: os.kill(pid, 15); time.sleep(2)
-        except (ProcessLookupError, PermissionError): pass
-    print(f"      Daemon: {('PID ' + str(_daemon_pid())) if _daemon_pid() else 'stopped'}")
+    state["down"] = True
+    for pid in _own_sync_pids():
+        _stop_process(pid, lambda: pid in _own_sync_pids())
+    if _own_sync_pids() or not _daemon_held_down():
+        print("      FAILED: the daemon or a previous pairing is still running. Nothing was erased.")
+        return 2
+    print("      Daemon: stopped")
 
     # 3. Wipe
     print("[3/7] Wiping baileys_auth/, lock, heartbeat...")
+    state["backup"] = backup_dir if backup_dir.is_dir() else None
+    state["wiped"] = True
     try:
         if AUTH_DIR.is_dir():
             subprocess.run(["rm", "-rf", str(AUTH_DIR)], check=True, timeout=60)
@@ -2298,7 +2440,10 @@ def _cmd_repair_locked(args) -> int:
 
     # 4. Launch sync.mjs
     print(f"[4/7] Launching sync.mjs (QR will appear shortly)...")
-    sync_proc = subprocess.Popen(
+    if not _daemon_held_down():
+        print("      FAILED: the daemon came back and would not stop.")
+        return 2
+    sync_proc = state["sync"] = subprocess.Popen(
         ["node", str(SYNC_SCRIPT)],
         cwd=str(SCRIPT_DIR),
         # Inherit the daemon's own inbox configuration, or the pairing export
@@ -2310,9 +2455,8 @@ def _cmd_repair_locked(args) -> int:
     )
 
     # 5. Wait for raw QR and render
-    if not _wait_for_file_nonempty(QR_RAW_FILE, timeout_s=30):
-        print("      FAILED: sync.mjs did not produce a QR within 30s.")
-        sync_proc.terminate()
+    if not _wait_for_file_nonempty(QR_RAW_FILE, timeout_s=90):
+        print("      FAILED: sync.mjs did not produce a QR within 90s.")
         return 2
 
     raw_qr = QR_RAW_FILE.read_text(encoding="utf-8").strip()
@@ -2333,8 +2477,6 @@ def _cmd_repair_locked(args) -> int:
     # 6. Wait for pair success
     if not _wait_for_log_marker(PAIR_LOG, "Connected. Receiving history", timeout_s=300):
         print("      FAILED: pair did not complete within 5 minutes.")
-        print(f"      To rollback: rm -rf baileys_auth && mv {backup_dir.name} baileys_auth")
-        sync_proc.terminate()
         return 2
 
     print("      Paired successfully.")
@@ -2349,6 +2491,12 @@ def _cmd_repair_locked(args) -> int:
         sync_proc.kill()
         sync_proc.wait(timeout=10)
 
+    # The new session replaces the one WhatsApp closed. A marker that cannot be
+    # read must not keep the daemon dormant after a good pairing.
+    for p in (LOGGED_OUT_FILE, LOGGED_OUT_ALERTED_FILE):
+        try: p.unlink()
+        except OSError: pass
+
     protected, protection_detail = _fix_chmod_auth_dir()
     if protected:
         print(f"      Credential permissions: {protection_detail}")
@@ -2362,6 +2510,7 @@ def _cmd_repair_locked(args) -> int:
     try:
         subprocess.run(["launchctl", "load", str(LAUNCHD_PLIST)],
                       capture_output=True, timeout=15, check=True)
+        state["loaded"] = True
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         print(f"      FAILED to start daemon: {e}")
         return 2

@@ -573,6 +573,35 @@ function isBaileysRequestRejection(err) {
 }
 // <<< retry-crash-guard
 
+// A pairing that nobody scans, or a socket that never opens, must not run
+// forever: while sync.mjs lives, the watchdog and wa-fix keep the daemon down.
+const OPEN_DEADLINE_MS = 120_000
+const NEVER_OPENED_LIMIT_MS = 15 * 60_000
+let currentSock = null
+let currentOpened = false
+let openDeadline = null
+const neverOpened = setTimeout(() => {
+  console.error('\nNo connection after 15 minutes; stopping. Run this again when the phone is at hand.')
+  try { protectSensitiveFiles() } finally { process.exit(1) }
+}, NEVER_OPENED_LIMIT_MS)
+
+function armOpenDeadline(sock) {
+  clearTimeout(openDeadline)
+  openDeadline = setTimeout(() => {
+    if (sock === currentSock && !currentOpened) endSocket(sock)
+  }, OPEN_DEADLINE_MS)
+}
+function endSocket(sock) {
+  try { sock.end(undefined) } catch { try { sock.ws?.close?.() } catch {} }
+}
+
+// The daemon stays dormant while this PID is pairing.
+const PAIRING_FILE = path.join(__dir, '.pairing')
+try { fs.writeFileSync(PAIRING_FILE, `${process.pid}\n`, { mode: 0o600 }) } catch {}
+process.on('exit', () => {
+  try { if (fs.readFileSync(PAIRING_FILE, 'utf8').trim() === String(process.pid)) fs.unlinkSync(PAIRING_FILE) } catch {}
+})
+
 async function connect() {
   // A legacy store may be 0644. Fix it through an O_NOFOLLOW descriptor before
   // loadStore reads bytes or any later write can replace it.
@@ -614,6 +643,10 @@ async function connect() {
       },
     }),
   })
+
+  currentSock = sock
+  currentOpened = false
+  armOpenDeadline(sock)
 
   sock.ev.on('creds.update', saveCreds)
 
@@ -670,6 +703,7 @@ async function connect() {
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
     if (qr) {
+      armOpenDeadline(sock)
       process.stdout.write('\x1Bc')
       console.log('────────────────────────────────────────────────────────')
       console.log('  whatsapp-vault-sync — Scan to connect')
@@ -691,6 +725,9 @@ async function connect() {
     }
 
     if (connection === 'open') {
+      currentOpened = true
+      clearTimeout(openDeadline)
+      clearTimeout(neverOpened)
       if (sessionBornHere) {
         const metadata = path.join(AUTH_DIR, '.baileys-version')
         const temp = `${metadata}.tmp-${process.pid}`
@@ -709,9 +746,10 @@ async function connect() {
     }
 
     if (connection === 'close') {
+      clearTimeout(openDeadline)
       const code = lastDisconnect?.error?.output?.statusCode
       if (code === DisconnectReason.loggedOut) {
-        console.log('\nLogged out. Delete baileys_auth/ and run again.')
+        console.log('\nLogged out. To link the phone again, run: python3 wa-fix.py repair')
         try { protectSensitiveFiles() } finally { process.exit(1) }
       }
       console.log('Connection dropped — reconnecting...')
@@ -723,6 +761,7 @@ async function connect() {
 process.on('unhandledRejection', (err) => {
   if (isBaileysRequestRejection(err)) {
     console.warn('Baileys request failed in background; sync remains available')
+    if (currentSock && !currentOpened) endSocket(currentSock)
     return
   }
   console.error('\nUnhandled rejection:', err && err.message ? err.message : err)

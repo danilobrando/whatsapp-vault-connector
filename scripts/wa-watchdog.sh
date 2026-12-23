@@ -166,18 +166,23 @@ PYEOF
 )"
 [ "$PAUSE_UNTIL" -gt "$NOW" ] 2>/dev/null && PAUSED=1
 
-UPDATE_LOCK_LIVE=0
-if [ -d "$UPDATE_LOCK_DIR" ]; then
-  _UPDATE_PID="$(cat "$UPDATE_LOCK_DIR/owner-pid" 2>/dev/null || echo '')"
-  _UPDATE_STARTED="$(cat "$UPDATE_LOCK_DIR/started-at" 2>/dev/null || stat -f %m "$UPDATE_LOCK_DIR" 2>/dev/null || stat -c %Y "$UPDATE_LOCK_DIR" 2>/dev/null || echo 0)"
-  case "$_UPDATE_STARTED" in *.*) _UPDATE_STARTED="${_UPDATE_STARTED%%.*}" ;; esac
-  case "$_UPDATE_STARTED" in ''|*[!0-9]*) _UPDATE_STARTED=0 ;; esac
-  _UPDATE_AGE=$(( NOW - _UPDATE_STARTED ))
-  case "$_UPDATE_PID" in
-    ''|*[!0-9]*) [ "$_UPDATE_AGE" -ge 0 ] && [ "$_UPDATE_AGE" -lt 5 ] && UPDATE_LOCK_LIVE=1 ;;
-    *) if [ "$_UPDATE_AGE" -le 7200 ] && kill -0 "$_UPDATE_PID" 2>/dev/null; then UPDATE_LOCK_LIVE=1; fi ;;
+# Read again right before acting: a repair or an update can take the lock while
+# this run is still looking for the PID.
+update_lock_live() {
+  local owner started now age
+  [ -d "$UPDATE_LOCK_DIR" ] || return 1
+  owner="$(cat "$UPDATE_LOCK_DIR/owner-pid" 2>/dev/null || echo '')"
+  started="$(cat "$UPDATE_LOCK_DIR/started-at" 2>/dev/null || stat -f %m "$UPDATE_LOCK_DIR" 2>/dev/null || stat -c %Y "$UPDATE_LOCK_DIR" 2>/dev/null || echo 0)"
+  started="${started%%.*}"
+  case "$started" in ''|*[!0-9]*) started=0 ;; esac
+  now="$(date +%s)"; age=$(( now - started ))
+  case "$owner" in
+    ''|*[!0-9]*) [ "$age" -ge 0 ] && [ "$age" -lt 5 ] ;;
+    *) [ "$age" -le 7200 ] && kill -0 "$owner" 2>/dev/null ;;
   esac
-fi
+}
+UPDATE_LOCK_LIVE=0
+update_lock_live && UPDATE_LOCK_LIVE=1
 
 job_loaded() {
   [ "$1" = 1 ] || return 1
@@ -203,6 +208,7 @@ DISCONNECTED_SINCE="$(hb disconnectedSince '')"
 SLEPT=0
 if [ -f "$LAST_RUN" ]; then
   PREV="$(cat "$LAST_RUN" 2>/dev/null || echo "$NOW")"
+  case "$PREV" in ''|*[!0-9]*) PREV="$NOW" ;; esac
   GAP=$(( NOW - PREV ))
   [ "$GAP" -gt "$SLEEP_GAP_SECONDS" ] && { SLEPT=1; log "gap ${GAP}s since last run — machine slept"; echo "$NOW" > "$SCRIPT_DIR/.wa-woke-at"; }
 fi
@@ -322,7 +328,8 @@ restart_daemon() {
     REASON="paused"; log "intentional pause is active; not loading or restarting jobs"
     return 1
   fi
-  if [ "$UPDATE_LOCK_LIVE" -eq 1 ]; then
+  if [ "$UPDATE_LOCK_LIVE" -eq 1 ] || update_lock_live; then
+    UPDATE_LOCK_LIVE=1
     REASON="update_locked"; log "update transaction is active; not loading or restarting daemon"
     return 1
   fi
@@ -359,6 +366,11 @@ restart_daemon() {
       sleep 1
     done
     ps -p "$1" >/dev/null 2>&1 && { log "PID $1 ignored SIGTERM; SIGKILL"; kill -KILL "$1" 2>/dev/null; }
+  fi
+  if update_lock_live; then
+    UPDATE_LOCK_LIVE=1
+    REASON="update_locked"; log "an update or repair started meanwhile; it loads the daemon itself"
+    return 1
   fi
   KICKED=1
   if ! job_loaded "$DAEMON_LABEL_VERIFIED" "$DAEMON_LABEL"; then
@@ -398,8 +410,16 @@ elif [ -f "$HEARTBEAT" ]; then
     if [ "$SLEPT" -eq 1 ]; then
       REASON="slept"; log "heartbeat ${AGE}s stale but machine slept — not restarting"
     else
-      REASON="heartbeat_stale"; log "PID $PID alive but heartbeat ${AGE}s stale; restart"
-      restart_daemon "$PID"
+      # After a nap shorter than SLEEP_GAP_SECONDS the heartbeat is as old as
+      # the nap, and a working daemon renews it within seconds.
+      sleep 25
+      MTIME_NOW="$(stat -f %m "$HEARTBEAT" 2>/dev/null || stat -c %Y "$HEARTBEAT" 2>/dev/null || echo 0)"
+      if [ "$MTIME_NOW" -gt "$MTIME" ]; then
+        REASON="heartbeat_resumed"; log "heartbeat was ${AGE}s stale and resumed — not restarting"
+      else
+        REASON="heartbeat_stale"; log "PID $PID alive but heartbeat ${AGE}s stale; restart"
+        restart_daemon "$PID"
+      fi
     fi
   fi
 fi

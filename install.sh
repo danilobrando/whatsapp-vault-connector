@@ -516,6 +516,7 @@ baileys_store.json
 .wa-fix-ok
 .wa-restart-last
 .wa-ipc-failing
+.pairing
 .run/
 .pair/
 .wa-health.jsonl
@@ -775,6 +776,7 @@ if ! SECRET_PERMISSIONS_REPORT="$(python3 "$SCRIPTS_DIR/wa-fix.py" secure-secret
   exit 1
 fi
 say "$SECRET_PERMISSIONS_REPORT"
+rm -f "$SCRIPTS_DIR/.wa-logged-out" "$SCRIPTS_DIR/.wa-logged-out-alerted"
 ok "Pairing complete."
 
 # ── Load launchd jobs ───────────────────────────────────────────────────────

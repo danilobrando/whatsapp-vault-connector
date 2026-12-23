@@ -1173,7 +1173,7 @@ atomic_dir() {
 
 ensure_gitignore_entries() {
   local entry
-  for entry in 'node_modules.prev/' 'mcp/node_modules.prev/' '.update-txn.*/' '.update-prev/' '.update-lock*/' 'baileys_auth_before_*/' '.baileys_auth.restore-*/' '.wa-paused*' '.wa-logged-out' '.wa-logged-out-alerted' '.daemon_heartbeat.tmp-*' '.daemon_heartbeat.logout-*' '.wa-watchdog-reachable' '.wa-fix.lock' '.wa-fix-ok' '.wa-restart-last' '.wa-ipc-failing' '.wa-health.jsonl' '.wa-alert-state' '.wa-mute' '.wa-watchdog-last-run' '.wa-woke-at' 'logs/'; do
+  for entry in 'node_modules.prev/' 'mcp/node_modules.prev/' '.update-txn.*/' '.update-prev/' '.update-lock*/' 'baileys_auth_before_*/' '.baileys_auth.restore-*/' '.wa-paused*' '.wa-logged-out' '.wa-logged-out-alerted' '.daemon_heartbeat.tmp-*' '.daemon_heartbeat.logout-*' '.wa-watchdog-reachable' '.wa-fix.lock' '.wa-fix-ok' '.wa-restart-last' '.wa-ipc-failing' '.pairing' '.wa-health.jsonl' '.wa-alert-state' '.wa-mute' '.wa-watchdog-last-run' '.wa-woke-at' 'logs/'; do
     if ! grep -Fqx "$entry" "$SCRIPTS_DIR/.gitignore" 2>/dev/null; then
       printf '%s\n' "$entry" >> "$SCRIPTS_DIR/.gitignore"
     fi

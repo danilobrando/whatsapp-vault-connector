@@ -1155,16 +1155,35 @@ function rememberMessage(key, message) {
 
 // ── Lock file ────────────────────────────────────────────────────────────────
 
+// >>> lock-owner
+// After a power cut the lock survives and its PID can belong to any process.
+// Only a node running daemon.mjs from this directory holds it; when ps cannot
+// say, a live PID keeps the lock.
+function lockHeldBy(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false
+  try { process.kill(pid, 0) } catch { return false }
+  const run = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } })
+  const ps = run('ps', ['-p', String(pid), '-o', 'args='])
+  if (ps.error || ps.status !== 0 || !ps.stdout?.trim()) return true
+  const [command, ...args] = ps.stdout.trim().split(/\s+/)
+  if (!path.basename(command).startsWith('node') || !args.some(a => path.basename(a) === 'daemon.mjs')) return false
+  const lsof = run(fs.existsSync('/usr/sbin/lsof') ? '/usr/sbin/lsof' : 'lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'])
+  const cwd = /^n(.+)$/m.exec(lsof.stdout || '')?.[1]
+  try {
+    const theirs = fs.statSync(cwd), ours = fs.statSync(__dir)
+    return theirs.ino === ours.ino && theirs.dev === ours.dev
+  } catch { return true }
+}
+// <<< lock-owner
+
 function acquireLock() {
   if (fs.existsSync(LOCK_FILE)) {
-    const pid = fs.readFileSync(LOCK_FILE, 'utf8').trim()
-    try {
-      process.kill(parseInt(pid), 0)
+    const pid = parseInt(fs.readFileSync(LOCK_FILE, 'utf8').trim(), 10)
+    if (lockHeldBy(pid)) {
       logger.fatal({ pid }, 'Another daemon is running')
       process.exit(1)
-    } catch {
-      logger.warn({ stalePid: pid }, 'Removing stale lock file')
     }
+    logger.warn({ stalePid: pid }, 'Removing stale lock file')
   }
   fs.writeFileSync(LOCK_FILE, String(process.pid))
 }
@@ -2740,33 +2759,52 @@ function authCredentialFingerprint() {
 }
 
 function matchingLoggedOutMarker() {
-  let data
+  let raw
   try {
-    data = JSON.parse(fs.readFileSync(LOGGED_OUT_FILE, 'utf8'))
+    raw = fs.readFileSync(LOGGED_OUT_FILE, 'utf8')
   } catch (err) { return err?.code !== 'ENOENT' }
   const fingerprint = authCredentialFingerprint()
-  if (!fingerprint || !data?.fingerprint) return true
-  if (data.fingerprint === fingerprint) return true
+  if (!fingerprint) return true
+  let marked = null
+  try { marked = JSON.parse(raw)?.fingerprint } catch {}
+  if (marked === fingerprint) return true
+  // Other credentials, or a marker cut short by a full disk: try once. If the
+  // session is still closed, WhatsApp says so and a complete marker is written.
   try { fs.unlinkSync(LOGGED_OUT_FILE) } catch {}
   return false
 }
 
-function recordLoggedOut() {
+// sync.mjs leaves its PID here while it pairs. The credentials change halfway
+// through a pairing, and connecting then would use the same identity twice.
+function pairingActive() {
   try {
-    fs.writeFileSync(LOGGED_OUT_FILE, JSON.stringify({
-      fingerprint: authCredentialFingerprint(),
-      at: new Date().toISOString(),
-    }), { mode: 0o600 })
-  } catch (err) { logger.warn({ errorClass: err?.name || 'Error' }, 'Could not persist logged-out state') }
-  const temp = `${HEARTBEAT_FILE}.logout-${process.pid}`
+    const pid = Number(fs.readFileSync(path.join(__dir, '.pairing'), 'utf8').trim())
+    if (!Number.isInteger(pid) || pid <= 0) return false
+    process.kill(pid, 0)
+    const ps = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', timeout: 5000 })
+    return ps.status !== 0 || /sync\.mjs/.test(ps.stdout)
+  } catch { return false }
+}
+
+function publishStateFile(file, suffix, data) {
+  const temp = `${file}.${suffix}-${process.pid}`
   try {
-    fs.writeFileSync(temp, JSON.stringify({ ts: new Date().toISOString(), pid: process.pid,
-      connected: false, state: 'LOGGED_OUT', ...inboundHealth() }), { mode: 0o600 })
-    fs.renameSync(temp, HEARTBEAT_FILE)
+    fs.writeFileSync(temp, JSON.stringify(data), { mode: 0o600 })
+    fs.renameSync(temp, file)
   } catch (err) {
     try { fs.unlinkSync(temp) } catch {}
-    logger.warn({ errorClass: err?.name || 'Error' }, 'Could not publish logged-out heartbeat')
+    throw err
   }
+}
+
+function recordLoggedOut() {
+  try {
+    publishStateFile(LOGGED_OUT_FILE, 'tmp', { fingerprint: authCredentialFingerprint(), at: new Date().toISOString() })
+  } catch (err) { logger.warn({ errorClass: err?.name || 'Error' }, 'Could not persist logged-out state') }
+  try {
+    publishStateFile(HEARTBEAT_FILE, 'logout', { ts: new Date().toISOString(), pid: process.pid,
+      connected: false, state: 'LOGGED_OUT', ...inboundHealth() })
+  } catch (err) { logger.warn({ errorClass: err?.name || 'Error' }, 'Could not publish logged-out heartbeat') }
 }
 // <<< runtime-recovery-state
 
@@ -2897,7 +2935,7 @@ function startPeriodicTasks() {
         })
       }
     }
-    if (loggedOutDormant && !matchingLoggedOutMarker() && !servicePaused) {
+    if (loggedOutDormant && !servicePaused && !pairingActive() && !matchingLoggedOutMarker()) {
       loggedOutDormant = false
       daemonState = DAEMON_STATE.STARTING
       disconnectedSince = null

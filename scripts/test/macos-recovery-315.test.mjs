@@ -2,6 +2,7 @@
 // All launchctl, process inspection, network, and alert calls are doubled here.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -238,7 +239,7 @@ test('repair owns the update lock, clears an active pause only after confirmatio
     assert.match(result.stdout, /Cleared the active pause/)
     assert.match(result.stderr, /another update, repair, or install holds/)
     const source = fs.readFileSync(path.join(f.dir, 'wa-fix.py'), 'utf8')
-    assert.ok(source.indexOf('_release_update_lock()\n    try:\n        subprocess.run(["launchctl", "load"') > source.indexOf('def _cmd_repair_locked'))
+    assert.ok(source.lastIndexOf('_release_update_lock()\n    try:\n        subprocess.run(["launchctl", "load"') > source.indexOf('def _repair_steps'))
   } finally { cleanup(f) }
 })
 
@@ -775,9 +776,10 @@ test('a restart needs lasting evidence and never kills a live or starting daemon
     run('w._daemon_pid=lambda: None\nassert w._fix_kickstart_daemon()[0] is False')
     assert.doesNotMatch(calls(f), /kickstart/)
     // One failed IPC probe is a warning; three minutes of them is a failure.
-    run('p=os.getppid()\nassert w._ipc_failing_for(p,True)==0\nassert not w._ipc_stuck(p)\n' +
-      'w.IPC_FAILING_FILE.write_text(f"{p} {time.time()-200}")\nassert w._ipc_failing_for(p,True)>=180 and w._ipc_stuck(p)\n' +
-      'assert not w._ipc_stuck(p+1)\nw._ipc_failing_for(p,False)\nassert not w.IPC_FAILING_FILE.exists()')
+    run('p=os.getppid(); n=time.time(); f=w.IPC_FAILING_FILE\nassert w._note_ipc_probe(p,False) is False\n' +
+      'f.write_text(f"{p} {n-7200} {n-7200} 5")\nassert w._note_ipc_probe(p,False) is False, "failures hours apart are not one incident"\n' +
+      'f.write_text(f"{p} {n-200} {n-60} 2")\nassert w._note_ipc_probe(p,False) and w._ipc_stuck(p) and not w._ipc_stuck(p+1)\n' +
+      'w._ipc_status=lambda: {"ok": True}\nassert "answers again" in w._fix_kickstart_daemon()[1] and not f.exists()')
     // Really stopped: start it without -k, once; the next runs give it time.
     fs.rmSync(path.join(f.dir, '.daemon_heartbeat'))
     run('w._daemon_pid=lambda: None\nw._fix_kickstart_daemon()\nassert w._fix_kickstart_daemon()[1].startswith("The daemon was started")')
@@ -826,4 +828,149 @@ test('watchdog starts a missing daemon without -k and leaves a starting one alon
       assert.doesNotMatch(calls(g), /kickstart -k/)
     } finally { cleanup(g) }
   } finally { cleanup(f) }
+})
+
+// Runs the real repair with a double of `node sync.mjs`, launchctl and curl.
+function repairFixture(syncBody) {
+  const f = fixture()
+  writeLoaded(f, [])
+  const auth = path.join(f.dir, 'baileys_auth')
+  fs.writeFileSync(path.join(auth, 'creds.json'), JSON.stringify({ me: { id: 'old@lid' } }))
+  fs.writeFileSync(path.join(f.dir, '.wa-logged-out'), '')
+  for (const name of ['open', 'tmutil']) fs.writeFileSync(path.join(f.bin, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(f.bin, 'node'), `#!/bin/bash\necho $$ > ${JSON.stringify(path.join(f.root, 'sync.pid'))}\nmkdir -p .pair baileys_auth\n${syncBody}\n`, { mode: 0o755 })
+  const body = `${plistScript(f)}
+from types import SimpleNamespace
+wf,wm=w._wait_for_file_nonempty,w._wait_for_log_marker
+w._wait_for_file_nonempty=lambda p,timeout_s: wf(p,timeout_s=3)
+w._wait_for_log_marker=lambda p,m,timeout_s: wm(p,m,timeout_s=6)
+w._render_qr_png=lambda _: None
+w._ipc_status=lambda *a: {"ok":True,"connected":True}
+w._daemon_pid=lambda: None
+raise SystemExit(w.cmd_repair(SimpleNamespace(yes=True)))
+`
+  const creds = () => { try { return JSON.parse(fs.readFileSync(path.join(auth, 'creds.json'), 'utf8')).me?.id } catch { return null } }
+  const syncAlive = () => { try { process.kill(Number(fs.readFileSync(path.join(f.root, 'sync.pid'), 'utf8')), 0); return true } catch { return false } }
+  return { f, body, creds, syncAlive, marker: path.join(f.dir, '.wa-logged-out'), lock: path.join(f.dir, '.update-lock') }
+}
+
+test('repair touches nothing when WhatsApp is unreachable', () => {
+  const r = repairFixture('exec sleep 60')
+  try {
+    const run = call(r.f, 'python3', ['-c', r.body], { STUB_HTTP_CODE: '000' })
+    assert.equal(run.status, 2, run.stdout + run.stderr)
+    assert.equal(r.creds(), 'old@lid')
+    assert.doesNotMatch(calls(r.f), /unload/)
+    assert.equal(fs.existsSync(r.lock), false)
+  } finally { cleanup(r.f) }
+})
+
+test('repair without a QR or a scan puts the previous session back and starts the daemon', () => {
+  for (const body of ['exec /bin/sleep 60', 'echo q > .pair/qr-raw.txt; echo "{}" > baileys_auth/creds.json; exec /bin/sleep 60']) {
+    const r = repairFixture(body)
+    try {
+      const run = call(r.f, 'python3', ['-c', r.body], { STUB_HTTP_CODE: '200' })
+      assert.equal(run.status, 2, run.stdout + run.stderr)
+      assert.match(run.stdout, /previous session was put back/)
+      assert.equal(r.creds(), 'old@lid')
+      assert.equal(r.syncAlive(), false, 'no orphan sync.mjs')
+      assert.match(calls(r.f), /^load .*daemon\.plist$/m)
+      assert.equal(fs.existsSync(r.lock), false)
+    } finally { cleanup(r.f) }
+  }
+})
+
+test('an interrupted repair leaves no orphan and restores the session', async () => {
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    const r = repairFixture('echo q > .pair/qr-raw.txt; exec /bin/sleep 60')
+    try {
+      const child = spawn('python3', ['-c', r.body], { cwd: r.f.dir, env: { ...r.f.env, STUB_HTTP_CODE: '200' }, stdio: 'ignore' })
+      const done = new Promise(resolve => child.on('close', resolve))
+      for (let i = 0; i < 100 && !fs.existsSync(path.join(r.f.root, 'sync.pid')); i++) await new Promise(x => setTimeout(x, 100))
+      await new Promise(x => setTimeout(x, 700))
+      child.kill(signal)
+      assert.equal(await done, 130, signal)
+      assert.equal(r.syncAlive(), false, signal)
+      assert.equal(r.creds(), 'old@lid', signal)
+      assert.equal(fs.existsSync(r.lock), false, signal)
+    } finally { cleanup(r.f) }
+  }
+})
+
+test('a good pairing keeps the new session and clears the logged-out marker', () => {
+  const r = repairFixture(`echo q > .pair/qr-raw.txt; echo '{"me":{"id":"new@lid"}}' > baileys_auth/creds.json; echo 'Connected. Receiving history...'; exec /bin/sleep 60`)
+  try {
+    const run = call(r.f, 'python3', ['-c', r.body], { STUB_HTTP_CODE: '200' })
+    assert.match(run.stdout, /Paired successfully/, run.stdout + run.stderr)
+    assert.equal(r.creds(), 'new@lid')
+    assert.equal(fs.existsSync(r.marker), false)
+    assert.equal(r.syncAlive(), false)
+    assert.doesNotMatch(run.stdout, /put back/)
+  } finally { cleanup(r.f) }
+})
+
+test('a cut-short logged-out marker does not outlive valid credentials', () => {
+  const a = DAEMON_SOURCE.indexOf('// >>> runtime-recovery-state')
+  const block = DAEMON_SOURCE.slice(a, DAEMON_SOURCE.indexOf('// <<< runtime-recovery-state', a))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-marker-'))
+  try {
+    const marker = path.join(root, '.wa-logged-out')
+    const api = new Function('fs', 'path', 'crypto', 'AUTH_DIR', 'LOGGED_OUT_FILE', 'HEARTBEAT_FILE', 'PAUSE_FILE', '__dir', 'decryptFingerprintKey', 'logger', 'inboundHealth', 'spawnSync',
+      `${block}\nreturn { matchingLoggedOutMarker, recordLoggedOut, pairingActive }`)(fs, path, crypto, root, marker, path.join(root, 'hb'), path.join(root, 'p'), root, Buffer.alloc(32), { warn() {} }, () => ({}), spawnSync)
+    fs.writeFileSync(path.join(root, 'creds.json'), JSON.stringify({ me: { id: 'x@lid' } }))
+    for (const bad of ['', '{"finger', '{"fingerprint":null}']) {
+      fs.writeFileSync(marker, bad)
+      assert.equal(api.matchingLoggedOutMarker(), false, bad)
+      assert.equal(fs.existsSync(marker), false)
+    }
+    api.recordLoggedOut()
+    assert.equal(api.matchingLoggedOutMarker(), true, 'the same closed session stays dormant')
+    assert.deepEqual(fs.readdirSync(root).filter(n => /-\d+$/.test(n)), [])
+    assert.equal(api.pairingActive(), false)
+    fs.writeFileSync(path.join(root, '.pairing'), String(process.pid))
+    assert.equal(api.pairingActive(), false, 'a reused PID is not a pairing')
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('a daemon lock is held only by this install\'s daemon', async () => {
+  const a = DAEMON_SOURCE.indexOf('// >>> lock-owner')
+  const block = DAEMON_SOURCE.slice(a, DAEMON_SOURCE.indexOf('// <<< lock-owner', a))
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wa-lock-')))
+  const other = path.join(root, 'other'); fs.mkdirSync(other)
+  for (const d of [root, other]) fs.writeFileSync(path.join(d, 'daemon.mjs'), 'setInterval(() => {}, 1000)\n')
+  const children = [root, other].map(cwd => spawn(process.execPath, ['daemon.mjs'], { cwd, stdio: 'ignore' }))
+  try {
+    await new Promise(x => setTimeout(x, 600))
+    const held = new Function('fs', 'path', 'process', 'spawnSync', '__dir', `${block}\nreturn lockHeldBy`)(fs, path, process, spawnSync, root)
+    assert.equal(held(children[0].pid), true)
+    assert.equal(held(children[1].pid), false, 'another install')
+    assert.equal(held(process.ppid), false, 'a reused PID')
+    assert.equal(held(process.pid), false)
+    assert.equal(held(NaN), false)
+  } finally { for (const c of children) c.kill('SIGKILL'); fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('watchdog rereads the lock before loading and waits for a heartbeat that resumes', () => {
+  const f = fixture()
+  try {
+    // The lock appears after the snapshot: pgrep, used to look for the PID, creates it.
+    writeLoaded(f, [f.watchdogLabel])
+    const lock = path.join(f.dir, '.update-lock')
+    fs.writeFileSync(path.join(f.bin, 'pgrep'), `#!/bin/bash\nmkdir -p ${JSON.stringify(lock)}; echo ${process.pid} > ${JSON.stringify(path.join(lock, 'owner-pid'))}; date +%s > ${JSON.stringify(path.join(lock, 'started-at'))}\nexit 1\n`, { mode: 0o755 })
+    assert.equal(call(f, '/bin/bash', [path.join(f.dir, 'wa-watchdog.sh')]).status, 0)
+    assert.doesNotMatch(calls(f), /bootstrap|kickstart/)
+  } finally { cleanup(f) }
+  const g = fixture()
+  const proc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  try {
+    writeLoaded(g, [g.daemonLabel, g.watchdogLabel])
+    const hb = writeHeartbeat(g, { pid: proc.pid, connected: true, state: 'CONNECTED' })
+    const old = Date.now() / 1000 - 600
+    fs.utimesSync(hb, old, old)
+    fs.writeFileSync(path.join(g.bin, 'sleep'), `#!/bin/sh\ntouch ${JSON.stringify(hb)}\n`, { mode: 0o755 })
+    assert.equal(call(g, '/bin/bash', [path.join(g.dir, 'wa-watchdog.sh')], { STUB_PID: String(proc.pid) }).status, 0)
+    assert.doesNotMatch(calls(g), /kickstart/)
+    assert.equal(proc.exitCode, null)
+    assert.equal(proc.signalCode, null)
+  } finally { proc.kill('SIGKILL'); cleanup(g) }
 })
