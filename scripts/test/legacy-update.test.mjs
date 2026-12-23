@@ -22,7 +22,8 @@ test('v3.0.1 and origin/main updaters upgrade the production daemon without lib/
       assertIsolatedDoubles(f)
       const update = spawnSync('/bin/bash', [path.join(f.source, 'update.sh')], { env: f.env, encoding: 'utf8', timeout: 15000 })
       assert.equal(update.status, 0, `${legacyRef}: ${update.stdout}\n${update.stderr}`)
-      assert.equal(fs.existsSync(path.join(f.scriptsDir, 'lib/baileys-compat.mjs')), false)
+      // v3.0.1 does not know lib/; the updater on main copies it since 3.1.x.
+      assert.equal(fs.existsSync(path.join(f.scriptsDir, 'lib/baileys-compat.mjs')), legacyRef === 'origin/main:update.sh')
       assert.match(fs.readFileSync(path.join(f.scriptsDir, 'daemon.mjs'), 'utf8'), /await import\('\.\/lib\/baileys-compat\.mjs'\)/)
 
       const skill = fs.readFileSync(path.join(f.home, '.claude/skills/whatsapp-recovery/SKILL.md'), 'utf8')
@@ -46,6 +47,8 @@ test('v3.0.1 and origin/main updaters upgrade the production daemon without lib/
 
       // Old update scripts regenerate the MCP launcher but do not know the new
       // package layout. The generated launcher migrates it from the checkout.
+      // The one on main installs it itself; drop it so the launcher must migrate too.
+      if (legacyRef === 'origin/main:update.sh') fs.rmSync(path.join(f.scriptsDir, 'mcp'), { recursive: true, force: true })
       assert.equal(fs.existsSync(path.join(f.scriptsDir, 'mcp/mcp-server.mjs')), false)
       fs.writeFileSync(path.join(f.stubBin, 'node'), '#!/bin/sh\nprintf "node %s\\n" "$*" >> "$STUB_LOG"\nexit 0\n', { mode: 0o755 })
       f.env.STUB_NPM_EMIT_OUTPUT = '1'
