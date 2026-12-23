@@ -378,9 +378,70 @@ restore_install_launchd_jobs_on_exit() {
       err "Could not reload $RESTORE_JOB_FAILURES launchd job(s) after the incomplete installation."
     fi
   fi
+  release_install_update_lock
   exit "$status"
 }
+INSTALL_LOCK_DIR="$SCRIPTS_DIR/.update-lock"
+INSTALL_LOCK_HELD=0
+release_install_update_lock() {
+  if [ "$(cat "$INSTALL_LOCK_DIR/owner-pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -f "$INSTALL_LOCK_DIR/owner-pid" "$INSTALL_LOCK_DIR/started-at"
+    rmdir "$INSTALL_LOCK_DIR" 2>/dev/null || true
+  fi
+  INSTALL_LOCK_HELD=0
+}
 trap restore_install_launchd_jobs_on_exit EXIT
+if ! python3 - "$INSTALL_LOCK_DIR" "$$" <<'PYEOF'
+import os, pathlib, sys, time
+lock, pid = pathlib.Path(sys.argv[1]), int(sys.argv[2])
+while True:
+    created = False
+    try:
+        lock.mkdir()
+        created = True
+        (lock / 'owner-pid').write_text(f'{pid}\n')
+        (lock / 'started-at').write_text(f'{time.time()}\n')
+        break
+    except FileExistsError:
+        try:
+            identity = lock.stat()
+            try: owner = int((lock / 'owner-pid').read_text())
+            except (OSError, ValueError): owner = 0
+            try: started = float((lock / 'started-at').read_text())
+            except (OSError, ValueError): started = identity.st_mtime
+            age = time.time() - started
+            alive = False
+            if owner > 0:
+                try: os.kill(owner, 0); alive = True
+                except ProcessLookupError: pass
+                except PermissionError: alive = True
+            if (alive or (owner == 0 and age < 5)) and age <= 2 * 60 * 60:
+                print(f'install: another update, repair, or install holds {lock}', file=sys.stderr)
+                raise SystemExit(1)
+            if lock.stat().st_ino != identity.st_ino: continue
+            stale = lock.with_name(f'.update-lock.stale-{time.time_ns()}')
+            lock.rename(stale)
+            print(f'install: moved stale lock to {stale.name}; recovering the interrupted transaction', file=sys.stderr)
+        except FileNotFoundError:
+            continue
+        except OSError as err:
+            print(f'install: cannot inspect {lock}: {err}', file=sys.stderr)
+            raise SystemExit(1)
+    except OSError as err:
+        if created:
+            for name in ('owner-pid', 'started-at'):
+                try: (lock / name).unlink()
+                except OSError: pass
+            try: lock.rmdir()
+            except OSError: pass
+        print(f'install: cannot create {lock}: {err}', file=sys.stderr)
+        raise SystemExit(1)
+PYEOF
+then
+  err "Installation stopped because another update, repair, or install holds the runtime lock."
+  exit 1
+fi
+INSTALL_LOCK_HELD=1
 INSTALL_JOBS_UNLOADED=1
 launchctl unload "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_DAEMON}.plist" 2>/dev/null || true
 launchctl unload "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_WATCHDOG}.plist" 2>/dev/null || true
@@ -446,9 +507,15 @@ baileys_store.json
 .daemon.lock
 .daemon_heartbeat
 .daemon_heartbeat.tmp-*
-.wa-paused
+.daemon_heartbeat.logout-*
+.wa-paused*
 .wa-logged-out
 .wa-logged-out-alerted
+.wa-watchdog-reachable
+.wa-fix.lock
+.wa-fix-ok
+.wa-restart-last
+.wa-ipc-failing
 .run/
 .pair/
 .wa-health.jsonl
@@ -460,6 +527,7 @@ wa-fix.log.jsonl
 logs/
 node_modules/
 node_modules.prev/
+.update-lock*/
 .update-txn.*/
 IGNORE
 # Keep it out of iCloud Drive as well (Apple honours a .nosync suffix only on
@@ -713,6 +781,7 @@ ok "Pairing complete."
 
 bold "Step 12/12: Loading launchd jobs (daemon + watchdog)"
 launchctl load "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_DAEMON}.plist"
+release_install_update_lock
 launchctl load "$HOME/Library/LaunchAgents/${LAUNCHD_LABEL_WATCHDOG}.plist"
 INSTALL_JOBS_RELOADED=1
 sleep 8

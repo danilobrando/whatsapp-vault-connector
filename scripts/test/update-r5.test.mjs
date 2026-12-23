@@ -214,6 +214,19 @@ for (const state of ['LOGGED_OUT', 'RECONNECTING']) {
   })
 }
 
+test('M-7: a session that was already logged out before update commits with a live dormant daemon', () => {
+  const f = createUpdateFixture()
+  try {
+    fs.writeFileSync(path.join(f.scriptsDir, '.daemon_heartbeat'), JSON.stringify({ pid: 1, connected: false, state: 'LOGGED_OUT' }))
+    fs.writeFileSync(path.join(f.scriptsDir, '.wa-logged-out'), '{"fingerprint":"synthetic"}\n')
+    f.env.STUB_HEARTBEAT_STATE = 'LOGGED_OUT'
+    const result = runUpdate(f, ['--source', f.source])
+    ok(result)
+    assert.match(output(result), /re-pairing is needed/i)
+    assert.ok(fs.readdirSync(path.join(f.scriptsDir, '.update-prev')).some(n => !n.startsWith('.pending-')))
+  } finally { cleanupFixture(f) }
+})
+
 test('M-8: incomplete rollback is marked and preserved by cleanup after 24 hours', () => {
   const f = createUpdateFixture()
   try {

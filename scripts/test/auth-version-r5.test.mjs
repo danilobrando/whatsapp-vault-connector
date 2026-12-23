@@ -242,7 +242,8 @@ fs.rename = (src, dst, cb) => {
     const calls = fs.readFileSync(f.env.HEARTBEAT_IO, 'utf8').trim().split('\n').map(JSON.parse)
     assert.deepEqual(calls.map(c => c.action), ['write', 'rename'])
     assert.match(calls[0].file, /\.daemon_heartbeat\.tmp-/)
-    assert.equal(calls[0].previous, '{"previous":true}')
+    // 3.1.5: a complete first heartbeat replaces the previous process's at startup.
+    assert.equal(typeof JSON.parse(calls[0].previous).pid, 'number')
     assert.equal(calls[1].src, calls[0].file)
     assert.equal(fs.realpathSync(calls[1].dst), fs.realpathSync(heartbeat))
     assert.equal(typeof JSON.parse(fs.readFileSync(heartbeat)).pid, 'number')

@@ -33,6 +33,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -154,7 +155,14 @@ def _label_refusal() -> str | None:
 HEARTBEAT_FILE = SCRIPT_DIR / ".daemon_heartbeat"
 AUDIT_FILE = SCRIPT_DIR / "audit.jsonl"
 PAUSE_FILE = SCRIPT_DIR / ".wa-paused"
+LOGGED_OUT_FILE = SCRIPT_DIR / ".wa-logged-out"
 UPDATE_LOCK_DIR = SCRIPT_DIR / ".update-lock"
+FIX_LOCK_FILE = SCRIPT_DIR / ".wa-fix.lock"          # one repair at a time
+FIX_OK_FILE = SCRIPT_DIR / ".wa-fix-ok"              # last clean `fix`
+RESTART_STAMP_FILE = SCRIPT_DIR / ".wa-restart-last" # shared with wa-watchdog.sh
+IPC_FAILING_FILE = SCRIPT_DIR / ".wa-ipc-failing"    # "<daemon pid> <first failure epoch>"
+RESTART_GRACE_SECONDS = 180  # a loaded Mac takes minutes to load the message store
+FIX_OK_TTL_SECONDS = 60
 
 
 def _watchdog_label_verified() -> bool:
@@ -194,15 +202,92 @@ def _live_update_lock() -> bool:
         return False
 
 
-def _launchctl_loaded(label: str, verified: bool) -> bool:
+def _acquire_update_lock(action: str) -> bool:
+    """Acquire update.sh's mkdir lock, moving only a lock it considers stale."""
+    while True:
+        created = False
+        try:
+            UPDATE_LOCK_DIR.mkdir()
+            created = True
+            (UPDATE_LOCK_DIR / "owner-pid").write_text(f"{os.getpid()}\n")
+            (UPDATE_LOCK_DIR / "started-at").write_text(f"{time.time()}\n")
+            return True
+        except FileExistsError:
+            try:
+                identity = UPDATE_LOCK_DIR.stat()
+                try: owner = int((UPDATE_LOCK_DIR / "owner-pid").read_text())
+                except (OSError, ValueError): owner = 0
+                try: started = float((UPDATE_LOCK_DIR / "started-at").read_text())
+                except (OSError, ValueError): started = identity.st_mtime
+                age = time.time() - started
+                alive = False
+                if owner > 0:
+                    try:
+                        os.kill(owner, 0)
+                        alive = True
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        alive = True
+                if (alive or (owner == 0 and age < 5)) and age <= 2 * 60 * 60:
+                    print(f"Cannot {action}: another update, repair, or install holds {UPDATE_LOCK_DIR}.", file=sys.stderr)
+                    return False
+                if UPDATE_LOCK_DIR.stat().st_ino != identity.st_ino:
+                    continue
+                stale = UPDATE_LOCK_DIR.with_name(f".update-lock.stale-{time.time_ns()}")
+                try:
+                    UPDATE_LOCK_DIR.rename(stale)
+                except FileNotFoundError:
+                    continue
+                print(f"Moved stale update lock to {stale.name}; recovering the interrupted transaction.", file=sys.stderr)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                print(f"Cannot inspect {UPDATE_LOCK_DIR}: {e}", file=sys.stderr)
+                return False
+        except OSError as e:
+            if created:
+                for name in ("owner-pid", "started-at"):
+                    try: (UPDATE_LOCK_DIR / name).unlink()
+                    except OSError: pass
+                try: UPDATE_LOCK_DIR.rmdir()
+                except OSError: pass
+            print(f"Cannot create {UPDATE_LOCK_DIR}: {e}", file=sys.stderr)
+            return False
+
+
+def _release_update_lock() -> None:
+    try:
+        if int((UPDATE_LOCK_DIR / "owner-pid").read_text().strip()) != os.getpid():
+            return
+    except (OSError, ValueError):
+        return
+    for name in ("owner-pid", "started-at"):
+        try: (UPDATE_LOCK_DIR / name).unlink()
+        except OSError: pass
+    try: UPDATE_LOCK_DIR.rmdir()
+    except OSError: pass
+
+
+def _launchctl_status(label: str, verified: bool) -> bool | None:
+    """True when loaded, False only for launchctl's explicit not-found result."""
     if not verified:
-        return False
+        return None
     try:
         out = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
                              capture_output=True, text=True, timeout=5)
-        return out.returncode == 0
+        if out.returncode == 0:
+            return True
+        message = f"{out.stdout}\n{out.stderr}".lower()
+        if re.search(r"could not find service|service .* not found|not found|no such process|does not exist", message):
+            return False
+        return None
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return None
+
+
+def _launchctl_loaded(label: str, verified: bool) -> bool:
+    return _launchctl_status(label, verified) is True
 
 
 def _bootstrap_job(label: str, plist: Path, verified: bool, during_pause: bool = False) -> tuple[bool, str]:
@@ -212,7 +297,12 @@ def _bootstrap_job(label: str, plist: Path, verified: bool, during_pause: bool =
         return False, "Connector is intentionally paused; run wa-fix.py resume first."
     if _live_update_lock():
         return True, "Skipped launchctl while this install's update transaction is active."
-    if _launchctl_loaded(label, verified):
+    if _sync_process_running():
+        return False, "sync.mjs is running for this install; launchd jobs were not bootstrapped."
+    job_state = _launchctl_status(label, verified)
+    if job_state is None:
+        return False, "launchctl print failed or timed out; job state is unknown, so no action was taken."
+    if job_state:
         return True, f"Job {label} is already loaded."
     try:
         subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist)],
@@ -351,6 +441,59 @@ def _pid_cwd(pid: int) -> str | None:
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
     return None
+
+
+def _runs_sync_mjs(pid: int) -> list[str] | None:
+    """Return sync.mjs argv for a node process, or None when it is not sync."""
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
+                             capture_output=True, text=True, timeout=5,
+                             errors="surrogateescape")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    toks = out.stdout.split()
+    if not toks or not os.path.basename(toks[0]).startswith("node"):
+        return None
+    return toks if any(os.path.basename(t) == "sync.mjs" for t in toks[1:]) else None
+
+
+def _sync_identity(pid: int) -> str:
+    """Return ours only when cwd or an explicit script path proves ownership."""
+    args = _runs_sync_mjs(pid)
+    if not args:
+        return NOT_OURS
+    cwd = _pid_cwd(pid)
+    if cwd is not None and os.path.exists(cwd):
+        if _same_path(cwd, SCRIPT_DIR):
+            return OURS
+    for token in args[1:]:
+        if os.path.basename(token) != "sync.mjs":
+            continue
+        candidate = Path(token)
+        if not candidate.is_absolute():
+            if cwd is None:
+                continue
+            candidate = Path(cwd) / candidate
+        try:
+            if candidate.resolve() == (SCRIPT_DIR / "sync.mjs").resolve():
+                return OURS
+        except OSError:
+            continue
+    return NOT_OURS
+
+
+def _sync_process_running() -> bool:
+    try:
+        out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "sync.mjs"],
+                             capture_output=True, text=True, timeout=5)
+        if out.returncode != 0:
+            return False
+        candidates = [int(x) for x in out.stdout.split()]
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    return any(_sync_identity(pid) == OURS for pid in candidates)
 
 
 def _runs_daemon_mjs(pid: int) -> bool:
@@ -570,6 +713,75 @@ def _daemon_code_identity() -> tuple[str | None, str | None]:
 # Fix actions
 # ---------------------------------------------------------------------------
 
+# `fix --quiet` runs at every Claude session start, dozens at once on a busy
+# Mac. Each run used `kickstart -k` on one missed probe: it killed a connected
+# daemon, and the next runs killed its replacement while it was still loading
+# (22-dic-2026: four outages of 2-3 minutes). A restart now needs evidence that
+# lasts, and never touches a daemon that shows life or was just started.
+def _daemon_start_time(pid: int | None) -> float | None:
+    """Process start as a Unix timestamp, or None when ps cannot say."""
+    if pid is None:
+        return None
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="],
+                             capture_output=True, text=True, timeout=5,
+                             env={**os.environ, "LC_ALL": "C"})
+        return datetime.strptime(out.stdout.strip(), "%a %b %d %H:%M:%S %Y").timestamp()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _live_daemon_pid() -> int | None:
+    """PID of a daemon with a fresh heartbeat and a live process, else None."""
+    hb, age = _read_heartbeat()
+    if hb is None or age is None or age > HEARTBEAT_STALE_SECONDS:
+        return None
+    try:
+        pid = int(hb.get("pid", 0) or 0)
+        if pid <= 0:
+            return None
+        os.kill(pid, 0)
+        return pid
+    except PermissionError:
+        return None
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _ipc_failing_for(pid: int | None, failing: bool) -> float:
+    """Seconds this daemon has failed every IPC probe; a good probe clears it."""
+    if not failing:
+        try: IPC_FAILING_FILE.unlink()
+        except OSError: pass
+        return 0.0
+    now = time.time()
+    try:
+        old_pid, since = IPC_FAILING_FILE.read_text().split()
+        if int(old_pid) == (pid or 0) and 0 <= now - float(since) <= 24 * 3600:
+            return now - float(since)
+    except (OSError, ValueError):
+        pass
+    try: IPC_FAILING_FILE.write_text(f"{pid or 0} {now}\n")
+    except OSError: pass
+    return 0.0
+
+
+def _ipc_stuck(pid: int | None) -> bool:
+    try:
+        old_pid, since = IPC_FAILING_FILE.read_text().split()
+        return int(old_pid) == (pid or 0) and time.time() - float(since) >= RESTART_GRACE_SECONDS
+    except (OSError, ValueError):
+        return False
+
+
+def _restart_age() -> float | None:
+    try:
+        age = time.time() - RESTART_STAMP_FILE.stat().st_mtime
+        return age if age >= 0 else None
+    except OSError:
+        return None
+
+
 def _fix_kickstart_daemon() -> tuple[bool, str]:
     """Load this install's daemon job if needed, otherwise restart it."""
     refusal = _label_refusal()
@@ -579,11 +791,21 @@ def _fix_kickstart_daemon() -> tuple[bool, str]:
         return False, "Connector is intentionally paused; run wa-fix.py resume first."
     if _live_update_lock():
         return True, "Skipped launchctl while this install's update transaction is active."
+    if _sync_process_running():
+        return False, "sync.mjs is running for this install; the daemon was not kickstarted."
     try:
         uid = os.getuid()
-        if not _launchctl_loaded(DAEMON_LABEL, DAEMON_LABEL_VERIFIED):
+        loaded = _launchctl_status(DAEMON_LABEL, DAEMON_LABEL_VERIFIED)
+        if loaded is None:
+            return False, "launchctl print failed or timed out; daemon job state is unknown, so no action was taken."
+        if not loaded:
             running_pid = _daemon_pid()
             if running_pid is not None:
+                hb, age = _read_heartbeat()
+                try: heartbeat_pid = int((hb or {}).get("pid", 0) or 0)
+                except (TypeError, ValueError): heartbeat_pid = 0
+                if hb and age is not None and age <= HEARTBEAT_STALE_SECONDS and heartbeat_pid == running_pid:
+                    return False, f"This install's daemon is already running with a fresh heartbeat (PID {running_pid}); leaving it alone."
                 # A manually started daemon cannot be adopted by launchd. Stop
                 # only the process already verified as this install's, then
                 # let bootstrap bring it back under the job's supervision.
@@ -600,8 +822,24 @@ def _fix_kickstart_daemon() -> tuple[bool, str]:
             if not ok:
                 return False, message
         else:
+            live = _live_daemon_pid()
+            if live is not None and not _ipc_stuck(live):
+                return False, f"The daemon shows life (PID {live}, fresh heartbeat); leaving it alone."
+            restarted = _restart_age()
+            if restarted is not None and restarted < RESTART_GRACE_SECONDS:
+                return False, f"The daemon was started {int(restarted)}s ago; giving it time to come up."
+            running_pid = _daemon_pid()
+            started = _daemon_start_time(running_pid)
+            if started is not None and 0 <= time.time() - started < RESTART_GRACE_SECONDS:
+                return False, f"The daemon (PID {running_pid}) is still starting; giving it time to come up."
+            try: RESTART_STAMP_FILE.touch()
+            except OSError: pass
+            # -k kills a running job. Without it launchctl starts a stopped job
+            # and leaves alone one that came up since the check.
+            kill = ["-k"] if running_pid is not None else []
+            _log_event("restart-daemon", "hung" if kill else "stopped", daemon_pid=running_pid)
             subprocess.run(
-                ["launchctl", "kickstart", "-k", f"gui/{uid}/{DAEMON_LABEL}"],
+                ["launchctl", "kickstart", *kill, f"gui/{uid}/{DAEMON_LABEL}"],
                 capture_output=True, text=True, timeout=10, check=True,
             )
         # Give it a moment to come up
@@ -666,6 +904,22 @@ def cmd_pause(args) -> int:
                            capture_output=True, text=True, timeout=10, check=True)
         except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
             failed.append(DAEMON_LABEL)
+    running_pid = _daemon_pid()
+    if running_pid is not None:
+        try:
+            os.kill(running_pid, 15)
+        except ProcessLookupError:
+            running_pid = None
+        except OSError:
+            failed.append(f"{DAEMON_LABEL} PID {running_pid}")
+        if running_pid is not None:
+            for _ in range(10):
+                time.sleep(1)
+                if _daemon_pid() != running_pid:
+                    running_pid = None
+                    break
+            if running_pid is not None:
+                failed.append(f"{DAEMON_LABEL} PID {running_pid} did not stop after SIGTERM")
     ok, detail = _fix_load_watchdog()
     if not ok:
         print(f"Warning: the watchdog is not loaded, so run resume yourself: {detail}", file=sys.stderr)
@@ -1008,7 +1262,8 @@ def run_checks() -> list[CheckResult]:
             f"Connector intentionally paused until {datetime.fromtimestamp(paused_until).astimezone().isoformat(timespec='minutes')}; run wa-fix.py resume to start it."))
 
     # 0. Inbound silence and diversity are notices only. See _check_inbound_freshness.
-    _hb_for_inbound, _ = _read_heartbeat()
+    _hb_for_inbound, _hb_for_inbound_age = _read_heartbeat()
+    logged_out = bool(_hb_for_inbound and _hb_for_inbound.get("state") == "LOGGED_OUT")
     results.append(_check_inbound_freshness(_hb_for_inbound))
 
     # 1. launchd plist
@@ -1038,20 +1293,36 @@ def run_checks() -> list[CheckResult]:
     if paused_until is not None:
         results.append(CheckResult(WARN, "daemon-job", "intentionally unloaded during the active pause"))
     elif DAEMON_LABEL_VERIFIED:
-        if _launchctl_loaded(DAEMON_LABEL, True):
+        job_state = _launchctl_status(DAEMON_LABEL, True)
+        if job_state is True:
             results.append(CheckResult(PASS, "daemon-job", "loaded"))
+        elif job_state is None:
+            results.append(CheckResult(UNKNOWN, "daemon-job", "launchctl print timed out or failed; job state is unknown and no action was taken."))
         else:
-            results.append(CheckResult(
-                FAIL, "daemon-job", "this install's daemon plist exists but its launchd job is not loaded.",
-                fix_auto=_fix_kickstart_daemon,
-                fix_manual=[f"launchctl bootstrap gui/{os.getuid()} '{LAUNCHD_PLIST}'"]))
+            running_pid = _daemon_pid()
+            try: heartbeat_pid = int((_hb_for_inbound or {}).get("pid", 0) or 0)
+            except (TypeError, ValueError): heartbeat_pid = 0
+            fresh_running = bool(running_pid is not None and _hb_for_inbound
+                                 and _hb_for_inbound_age is not None
+                                 and _hb_for_inbound_age <= HEARTBEAT_STALE_SECONDS
+                                 and heartbeat_pid == running_pid)
+            if fresh_running:
+                results.append(CheckResult(WARN, "daemon-job", f"launchd job is not loaded, but this install's daemon is running with a fresh heartbeat (PID {running_pid}); leaving it alone."))
+            else:
+                results.append(CheckResult(
+                    FAIL, "daemon-job", "this install's daemon plist exists but its launchd job is not loaded.",
+                    fix_auto=_fix_kickstart_daemon,
+                    fix_manual=[f"launchctl bootstrap gui/{os.getuid()} '{LAUNCHD_PLIST}'"]))
     else:
         results.append(CheckResult(UNKNOWN, "daemon-job", "daemon job ownership could not be verified; no launchctl action taken."))
 
     # 1b. A verified watchdog can be restored by fix after launchd bootout.
     if _FOUND_WATCHDOG is not None:
-        if _launchctl_loaded(WATCHDOG_LABEL, True):
+        watchdog_state = _launchctl_status(WATCHDOG_LABEL, True)
+        if watchdog_state is True:
             results.append(CheckResult(PASS, "watchdog-job", "loaded"))
+        elif watchdog_state is None:
+            results.append(CheckResult(UNKNOWN, "watchdog-job", "launchctl print timed out or failed; job state is unknown and no action was taken."))
         else:
             results.append(CheckResult(
                 FAIL, "watchdog-job", "this install's watchdog plist exists but its launchd job is not loaded.",
@@ -1064,7 +1335,9 @@ def run_checks() -> list[CheckResult]:
         results.append(CheckResult(UNKNOWN, "watchdog-job", "this install's watchdog plist was not found."))
 
     # 2. Auth dir
-    if not AUTH_DIR.is_dir():
+    if logged_out:
+        results.append(CheckResult(WARN, "auth-dir", "WhatsApp logged this device out; credentials are dormant until re-pairing."))
+    elif not AUTH_DIR.is_dir():
         results.append(CheckResult(
             FAIL, "auth-dir",
             f"{AUTH_DIR} missing. WhatsApp is not paired.",
@@ -1174,12 +1447,17 @@ def run_checks() -> list[CheckResult]:
     if hb is None or "crashes24h" not in hb:
         results.append(CheckResult(UNKNOWN, "crash-loop", "daemon does not publish process crash history yet."))
     else:
-        crashes_1h = int(hb.get("crashes1h", 0) or 0)
+        crashes_1h = int(hb.get("crashes1h", 0) or 0) if age is not None and age <= 3600 else 0
         crashes_24h = int(hb.get("crashes24h", 0) or 0)
         starts_24h = int(hb.get("starts24h", 0) or 0)
-        if crashes_1h >= 6:
+        if crashes_1h >= 6 and hb.get("connected") and age is not None and age <= HEARTBEAT_STALE_SECONDS:
+            results.append(CheckResult(WARN, "crash-loop",
+                                       f"{crashes_1h} unexpected daemon exits in the last hour ({crashes_24h} in 24h; {starts_24h} starts), but the daemon is connected with a fresh heartbeat."))
+        elif crashes_1h >= 6:
             results.append(CheckResult(FAIL, "crash-loop",
-                                       f"{crashes_1h} unexpected daemon exits in the last hour ({crashes_24h} in 24h; {starts_24h} starts)."))
+                                       f"{crashes_1h} unexpected daemon exits in the last hour ({crashes_24h} in 24h; {starts_24h} starts).",
+                                       fix_manual=[f"Review: python3 {Path(__file__).name} doctor",
+                                                   f"Inspect logs: tail -n 100 '{SCRIPT_DIR / 'logs' / 'daemon.log'}'"]))
         elif crashes_1h >= 3:
             results.append(CheckResult(WARN, "crash-loop",
                                        f"{crashes_1h} unexpected daemon exits in the last hour ({crashes_24h} in 24h; {starts_24h} starts)."))
@@ -1192,8 +1470,8 @@ def run_checks() -> list[CheckResult]:
     # daemon run that no longer exists.
     if hb is not None and age is not None and age <= HEARTBEAT_STALE_SECONDS:
         if hb.get("state") == "LOGGED_OUT":
-            results.append(CheckResult(WARN, "wa-connection",
-                                       "WhatsApp logged this device out. Re-pairing needs the phone; credentials were kept."))
+            results.append(CheckResult(FAIL, "wa-connection",
+                                       "WhatsApp logged this device out. Re-pairing needs the phone; run wa-fix.py repair."))
         elif hb.get("connected"):
             results.append(CheckResult(PASS, "wa-connection", "daemon reports connected=true"))
         else:
@@ -1211,7 +1489,11 @@ def run_checks() -> list[CheckResult]:
     if SOCKET_PATH.exists():
         status = _ipc_status()
         if status and status.get("ok"):
+            _ipc_failing_for(pid, False)
             results.append(CheckResult(PASS, "ipc", "socket responds to status query"))
+        elif status is None and _ipc_failing_for(pid, True) < RESTART_GRACE_SECONDS:
+            results.append(CheckResult(
+                WARN, "ipc", "Socket did not answer this time; a restart needs three minutes of failures."))
         elif status is None:
             results.append(CheckResult(
                 FAIL, "ipc",
@@ -1219,7 +1501,10 @@ def run_checks() -> list[CheckResult]:
                 fix_auto=_fix_kickstart_daemon,
             ))
     else:
-        if pid is not None:
+        if pid is not None and _ipc_failing_for(pid, True) < RESTART_GRACE_SECONDS:
+            results.append(CheckResult(
+                WARN, "ipc", "Daemon is running but its socket is not there yet (it may be starting)."))
+        elif pid is not None:
             results.append(CheckResult(
                 FAIL, "ipc",
                 f"Daemon running but {SOCKET_PATH} missing; IPC unavailable.",
@@ -1306,6 +1591,11 @@ def run_checks() -> list[CheckResult]:
             WARN, "daemon-state",
             f"state: UNSTABLE — {recon} reconnects in the last 5 minutes, but nothing "
             f"indicates messages are failing. Usually a flaky network. Sends still work."))
+    elif dstate == "LOGGED_OUT":
+        results.append(CheckResult(
+            FAIL, "daemon-state",
+            "WhatsApp logged this device out. Re-pairing needs the phone.",
+            fix_manual=[f"Run: python3 {Path(__file__).name} repair"]))
     elif dstate != "CONNECTED":
         results.append(CheckResult(WARN, "daemon-state",
                                    f"state: {dstate} (reconnects={recon}, sends={sends})"))
@@ -1583,6 +1873,36 @@ def cmd_doctor(args) -> int:
 
 def cmd_fix(args) -> int:
     quiet = bool(getattr(args, "quiet", False))
+    if quiet:
+        try: ok_age = time.time() - FIX_OK_FILE.stat().st_mtime
+        except OSError: ok_age = -1.0
+        if 0 <= ok_age < FIX_OK_TTL_SECONDS and _live_daemon_pid() is not None:
+            return 0
+    try:
+        lock = open(FIX_LOCK_FILE, "a")
+    except OSError:
+        return _cmd_fix(args, quiet)
+    with lock:
+        deadline = time.time() + (0 if quiet else 90)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if quiet:
+                    return 0  # another session's repair is already on it
+                if time.time() >= deadline:
+                    print("Another repair is still running; try again in a minute.", file=sys.stderr)
+                    return 2
+                time.sleep(1)
+        code = _cmd_fix(args, quiet)
+        if code == 0:
+            try: FIX_OK_FILE.touch()
+            except OSError: pass
+        return code
+
+
+def _cmd_fix(args, quiet: bool) -> int:
 
     def out(msg: str = ""):
         if not quiet:
@@ -1659,8 +1979,9 @@ def cmd_fix(args) -> int:
     else:
         out(f"{pending2} issue(s) still need attention. Follow the manual steps printed above.")
         if quiet:
+            pending_names = [r.name for r in results2 if r.status in ("FAIL", "UNKNOWN")]
             print(
-                f"whatsapp fix: {pending2} issue(s) need attention ({', '.join(manual_names)}). "
+                f"whatsapp fix: checks still {', '.join(pending_names)} need attention. "
                 f"Run: python3 {Path(__file__).resolve()} fix",
                 file=sys.stderr,
             )
@@ -1904,6 +2225,22 @@ def cmd_repair(args) -> int:
             print("Aborted.")
             return 1
 
+    if not _acquire_update_lock("repair"):
+        return 2
+    try:
+        if _pause_until() is not None:
+            try:
+                PAUSE_FILE.unlink()
+            except OSError as e:
+                print(f"Cannot clear active pause: {e}", file=sys.stderr)
+                return 2
+            print("Cleared the active pause; repair will restart the daemon when pairing finishes.")
+        return _cmd_repair_locked(args)
+    finally:
+        _release_update_lock()
+
+
+def _cmd_repair_locked(args) -> int:
     _ensure_pair_dir()
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_dir = SCRIPT_DIR / f"baileys_auth_pre_repair_{ts}"
@@ -2019,6 +2356,9 @@ def cmd_repair(args) -> int:
         print(f"      WARNING: could not secure credential permissions: {protection_detail}")
 
     print("[7/7] Starting daemon + verifying...")
+    # The final load must be able to pass the same lock guard used by fix and
+    # the watchdog; all destructive pairing work is complete at this point.
+    _release_update_lock()
     try:
         subprocess.run(["launchctl", "load", str(LAUNCHD_PLIST)],
                       capture_output=True, timeout=15, check=True)

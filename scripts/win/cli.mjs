@@ -305,7 +305,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   // A request Baileys makes in the background (a retry for an undecryptable
   // message) must not end the capture; anything else still fails loudly.
   process.on('unhandledRejection', (err) => {
-    if (err?.isBoom && /@whiskeysockets[\\/]baileys[\\/]/.test(String(err?.stack || ''))) return
+    if ((Number.isInteger(err) && err >= 1000 && err <= 4999) ||
+        (err?.isBoom && /@whiskeysockets[\\/]baileys[\\/]/.test(String(err?.stack || '')))) return
     process.stderr.write(`error: ${err && err.message ? err.message : err}\n`)
     process.exit(exitCodeFor(err))
   })

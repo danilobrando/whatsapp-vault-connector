@@ -86,7 +86,7 @@ test('a pre-3.1.0 install with its old launcher keeps the former MCP choice', ()
   }
 })
 
-function installFixture(waMcp) {
+function installFixture(waMcp, { failNpm = false } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 's3-0963-install-'))
   const home = path.join(temp, 'home')
   const bin = path.join(temp, 'bin')
@@ -96,13 +96,14 @@ function installFixture(waMcp) {
   fs.writeFileSync(log, '')
   fs.writeFileSync(path.join(bin, 'launchctl'), '#!/bin/sh\nprintf "launchctl %s\\n" "$*" >> "$STUB_LOG"\nexit 0\n', { mode: 0o755 })
   fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-  fs.writeFileSync(path.join(bin, 'npm'), '#!/bin/sh\nprintf "npm %s\\n" "$*" >> "$STUB_LOG"\nif [ "${1:-}" = --version ]; then echo 10.9.7; exit 0; fi\nif [ "${1:-}" = ci ]; then mkdir -p node_modules; fi\nexit 0\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, 'npm'), '#!/bin/sh\nprintf "npm %s\\n" "$*" >> "$STUB_LOG"\nif [ "${1:-}" = --version ]; then echo 10.9.7; exit 0; fi\nif [ "${1:-}" = ci ] && [ "${STUB_NPM_FAIL:-0}" = 1 ]; then exit 1; fi\nif [ "${1:-}" = ci ]; then mkdir -p node_modules; fi\nexit 0\n', { mode: 0o755 })
   fs.writeFileSync(path.join(bin, 'node'), '#!/bin/sh\nprintf "node %s\\n" "$*" >> "$STUB_LOG"\nif [ "${1:-}" = --version ]; then echo v22.22.2; fi\nexit 0\n', { mode: 0o755 })
   const env = {
     ...process.env,
     HOME: home,
     PATH: `${bin}:${process.env.PATH}`,
     STUB_LOG: log,
+    STUB_NPM_FAIL: failNpm ? '1' : '0',
   }
   if (waMcp !== undefined) env.WA_MCP = waMcp
   else delete env.WA_MCP
@@ -119,6 +120,11 @@ test('install.sh runs in isolated homes for WA_MCP true/false and a piped Contin
     try {
       assert.equal(f.result.status, 0, `${choice}: ${f.result.stdout}\n${f.result.stderr}`)
       const scripts = path.join(f.home, 'second-brain/connectors/whatsapp')
+      assert.equal(fs.existsSync(path.join(scripts, '.update-lock')), false, 'install releases its runtime lock on success')
+      const ignored = fs.readFileSync(path.join(scripts, '.gitignore'), 'utf8').split(/\r?\n/)
+      for (const entry of ['.wa-paused*', '.wa-logged-out', '.wa-logged-out-alerted', '.daemon_heartbeat.tmp-*', '.daemon_heartbeat.logout-*', '.wa-watchdog-reachable', '.update-lock*/', 'logs/']) {
+        assert.ok(ignored.includes(entry), `installer should ignore ${entry}`)
+      }
       const calls = fs.readFileSync(f.log, 'utf8')
       assert.match(calls, /node sync\.mjs --groups/)
       assert.match(calls, /npm ci --omit=dev/)
@@ -139,6 +145,14 @@ test('install.sh runs in isolated homes for WA_MCP true/false and a piped Contin
       fs.rmSync(f.temp, { recursive: true, force: true })
     }
   }
+
+  const failed = installFixture('false', { failNpm: true })
+  try {
+    assert.notEqual(failed.result.status, 0)
+    const scripts = path.join(failed.home, 'second-brain/connectors/whatsapp')
+    assert.equal(fs.existsSync(path.join(scripts, '.update-lock')), false, 'EXIT trap releases its lock after an install failure')
+    assert.match(fs.readFileSync(failed.log, 'utf8'), /launchctl unload .*daemon\.plist/)
+  } finally { fs.rmSync(failed.temp, { recursive: true, force: true }) }
 
   // Seven earlier prompts receive their defaults. The only explicit response
   // is Y for Continue; a non-TTY install defaults MCP to false and consumes Y

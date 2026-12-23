@@ -888,6 +888,10 @@ test('a receipt rejected on connection close cannot ACK; unreadable state and op
 })
 
 test('pending eviction counts originals, logs no identifiers and reaches the real heartbeat across sockets', async () => {
+  const payloadStart = source.indexOf('function heartbeatPayload() {')
+  const payloadEnd = source.indexOf('\nfunction writeInitialHeartbeat()', payloadStart)
+  assert.ok(payloadStart > 0 && payloadEnd > payloadStart)
+  const payload = source.slice(payloadStart, payloadEnd)
   const heartbeatStart = source.indexOf('  // Heartbeat: touch a file periodically.')
   const heartbeatEnd = source.indexOf('  // Audit rotation + retention', heartbeatStart)
   assert.ok(heartbeatStart > 0 && heartbeatEnd > heartbeatStart)
@@ -916,7 +920,7 @@ test('pending eviction counts originals, logs no identifiers and reaches the rea
     }
     // Execute the unmodified heartbeat callback with recording fs/timers; this
     // proves the serialized file gets the new field, not just a health getter.
-    const implementation = new Function('context', `with (context) { ${code}\n${heartbeat}\nreturn protectUndecryptableAck }`)(context)
+    const implementation = new Function('context', `with (context) { ${code}\n${payload}\n${heartbeat}\nreturn protectUndecryptableAck }`)(context)
     const readHeartbeat = () => { tick(); return snapshot }
     assert.equal(readHeartbeat().generalAckPendingEvicted, 0)
     const c = await setup({ kind: 'ok', buffer: true, implementation, maxPendingOriginals: 2 })

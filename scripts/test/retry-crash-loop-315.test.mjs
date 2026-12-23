@@ -82,10 +82,38 @@ test('only Baileys request errors are survivable', () => {
   assert.equal(isBaileysRequestRejection(new TypeError('ours')), false)
   assert.equal(isBaileysRequestRejection(Object.assign(new Error('x'), { isBoom: true, stack: 'at daemon.mjs' })), false)
   assert.equal(isBaileysRequestRejection(undefined), false)
+  for (const code of [1000, 1001, 4000, 4999]) assert.equal(isBaileysRequestRejection(code), true)
+  for (const code of [999, 5000, '1000']) assert.equal(isBaileysRequestRejection(code), false)
 })
 
 test('the daemon wires both pieces', () => {
   const socket = DAEMON.slice(DAEMON.indexOf('sock = makeWASocket({'))
   assert.match(socket.slice(0, 3000), /placeholderResendCache: createPlaceholderResendCache\(/)
   assert.match(DAEMON, /process\.on\('unhandledRejection'/)
+  assert.match(DAEMON, /if \(!connected && sock\)[\s\S]{0,160}sock\.end\(undefined\)/)
+  assert.match(DAEMON, /120_000\)[\s\S]{0,60}openDeadline\.unref\?\.\(\)/)
+  assert.match(DAEMON, /beginProcessRun\(\)\n  writeInitialHeartbeat\(\)/)
+  assert.match(DAEMON, /if \(loggedOutDormant \|\| servicePaused\) return/)
+  assert.match(DAEMON, /unavailableSkipped24h/)
+  assert.match(DAEMON, /if \(!connected\) disconnectedSince \|\|=/)
+  assert.match(DAEMON, /Connect after pause failed[\s\S]{0,180}scheduleReconnect\(reconnectDelay, 'retry-after-pause'\)/)
+  assert.match(DAEMON, /Connect after re-pair failed[\s\S]{0,180}scheduleReconnect\(reconnectDelay, 'retry-after-repair'\)/)
+  assert.match(DAEMON, /if \(oldSock === sock && openDeadline\)[\s\S]{0,60}clearTimeout\(openDeadline\)/)
+  assert.match(DAEMON, /if \(sock\)[\s\S]{0,140}connected = false[\s\S]{0,180}retireSocket\(sock, offlineGuard\)/)
+})
+
+test('sync and the Windows adapter carry the exact daemon guard and sync uses both cache and rejection handler', () => {
+  const sync = fs.readFileSync(path.join(SCRIPTS, 'sync.mjs'), 'utf8')
+  const adapter = fs.readFileSync(path.join(SCRIPTS, 'win/lib/adapter.mjs'), 'utf8')
+  const block = source => {
+    const a = source.indexOf('// >>> retry-crash-guard')
+    const b = source.indexOf('// <<< retry-crash-guard', a)
+    assert.ok(a >= 0 && b > a)
+    return source.slice(a, b)
+  }
+  assert.equal(block(sync), block(DAEMON))
+  assert.equal(block(adapter), block(DAEMON))
+  assert.match(sync.slice(sync.indexOf('const sock = makeWASocket({')).slice(0, 1500), /placeholderResendCache: createPlaceholderResendCache\(/)
+  assert.match(sync, /process\.on\('unhandledRejection'/)
+  assert.match(sync, /try \{ protectSensitiveFiles\(\) \} finally \{ process\.exit\(1\) \}/)
 })

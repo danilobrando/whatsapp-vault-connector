@@ -389,13 +389,25 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+PRE_UPDATE_LOGGED_OUT="$(python3 - "$SCRIPTS_DIR/.daemon_heartbeat" "$SCRIPTS_DIR/.wa-logged-out" <<'PYEOF'
+import json, pathlib, sys
+heartbeat, marker = map(pathlib.Path, sys.argv[1:])
+logged_out = marker.exists()
+try:
+    logged_out = logged_out or str(json.loads(heartbeat.read_text()).get('state', '')).upper() in ('LOGGED_OUT', 'LOGGEDOUT')
+except (OSError, ValueError, TypeError):
+    pass
+print('1' if logged_out else '0')
+PYEOF
+)"
+
 wait_for_daemon() {
   local seconds="${WA_UPDATE_HEALTH_SECONDS:-45}" elapsed=0 seen_pid="" sample status
-  local connected_count=0 last_token="" last_fresh="" current_pid connected token retries=0
+  local connected_count=0 last_token="" last_fresh="" current_pid connected token logged_out retries=0
   case "$seconds" in ''|*[!0-9]*) echo "update: WA_UPDATE_HEALTH_SECONDS must be a non-negative integer" >&2; return 2 ;; esac
   while :; do
     status=0
-    sample="$(python3 - "$SCRIPTS_DIR/.daemon_heartbeat" "${WA_UPDATE_HEARTBEAT_MAX_AGE_SECONDS:-25}" "$seen_pid" <<'PYEOF'
+    sample="$(python3 - "$SCRIPTS_DIR/.daemon_heartbeat" "${WA_UPDATE_HEARTBEAT_MAX_AGE_SECONDS:-25}" "$seen_pid" "$PRE_UPDATE_LOGGED_OUT" <<'PYEOF'
 import json, os, pathlib, sys, time
 p = pathlib.Path(sys.argv[1])
 if sys.argv[3]:
@@ -406,15 +418,15 @@ try:
     with p.open(encoding='utf-8') as stream:
         data = json.load(stream)
         stamp = os.fstat(stream.fileno()).st_mtime_ns
-    if str(data.get('state', '')).upper() in ('LOGGED_OUT', 'LOGGEDOUT'):
-        raise SystemExit(2)
+    logged_out = str(data.get('state', '')).upper() in ('LOGGED_OUT', 'LOGGEDOUT')
+    if logged_out and sys.argv[4] != '1': raise SystemExit(2)
     pid = int(data['pid'])
     if pid <= 0: raise ValueError('invalid PID')
     os.kill(pid, 0)
     if sys.argv[3] and pid != int(sys.argv[3]): raise SystemExit(2)
     age = time.time() - stamp / 1e9
     if not 0 <= age <= int(sys.argv[2]): raise SystemExit(1)
-    print(pid, 1 if data.get('connected') is True else 0, stamp)
+    print(pid, 1 if data.get('connected') is True else 0, stamp, 1 if logged_out else 0)
 except json.JSONDecodeError:
     raise SystemExit(3)
 except (OSError, ValueError, KeyError, TypeError):
@@ -426,9 +438,13 @@ PYEOF
       return 1
     fi
     if [ "$status" = 0 ]; then
-      read -r current_pid connected token <<< "$sample"
+      read -r current_pid connected token logged_out <<< "$sample"
       seen_pid="$current_pid"
       last_fresh="$token"
+      if [ "$logged_out" = 1 ] && [ "$PRE_UPDATE_LOGGED_OUT" = 1 ]; then
+        echo "update: daemon remains logged out; re-pairing is needed"
+        return 0
+      fi
       if [ "$connected" = 1 ]; then
         if [ "$token" != "$last_token" ]; then connected_count=$((connected_count + 1)); fi
       else
@@ -1157,7 +1173,7 @@ atomic_dir() {
 
 ensure_gitignore_entries() {
   local entry
-  for entry in 'node_modules.prev/' 'mcp/node_modules.prev/' '.update-txn.*/' '.update-prev/' '.update-lock*/' 'baileys_auth_before_*/' '.baileys_auth.restore-*/'; do
+  for entry in 'node_modules.prev/' 'mcp/node_modules.prev/' '.update-txn.*/' '.update-prev/' '.update-lock*/' 'baileys_auth_before_*/' '.baileys_auth.restore-*/' '.wa-paused*' '.wa-logged-out' '.wa-logged-out-alerted' '.daemon_heartbeat.tmp-*' '.daemon_heartbeat.logout-*' '.wa-watchdog-reachable' '.wa-fix.lock' '.wa-fix-ok' '.wa-restart-last' '.wa-ipc-failing' '.wa-health.jsonl' '.wa-alert-state' '.wa-mute' '.wa-watchdog-last-run' '.wa-woke-at' 'logs/'; do
     if ! grep -Fqx "$entry" "$SCRIPTS_DIR/.gitignore" 2>/dev/null; then
       printf '%s\n' "$entry" >> "$SCRIPTS_DIR/.gitignore"
     fi

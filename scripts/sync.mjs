@@ -536,6 +536,43 @@ async function resolveWaWebVersion({ env = process.env, fetchImpl = globalThis.f
 }
 // <<< wa-web-version
 
+// >>> retry-crash-guard
+// 3.1.5: for an undecryptable message Baileys 6.7.24 first asks the user's own
+// phone for a copy (a peer message to our PHONE NUMBER) and only then sends the
+// sender a retry receipt. After a re-link the phone talks to us by LID, so there
+// is no session under the number; WhatsApp answers that key query `bad-request`,
+// the retry receipt is never sent, and the rejection (nobody awaits it) kills
+// the process. The server redelivers the same message on reconnect: a crash loop
+// that loses messages (22-dic-2026: ~100 restarts in a day, 184 messages).
+//
+// This is the cache Baileys consults before asking the phone. While there is no
+// session under the number it answers "already asked", so Baileys goes straight
+// to the retry receipt. With a session, it is an ordinary cache.
+function createPlaceholderResendCache({ canAskPhone }) {
+  const asked = new Map()
+  return {
+    get(id) {
+      if (asked.has(id)) return asked.get(id)
+      let can = true
+      try { can = canAskPhone() } catch {}
+      return can ? undefined : true
+    },
+    set(id, value) { asked.set(id, value) },
+    del(id) { asked.delete(id) },
+    flushAll() { asked.clear() },
+  }
+}
+
+// A failed request to WhatsApp inside Baileys is not a reason to die: launchd
+// would restart us into the same backlog. Anything that is not a Baileys
+// server/connection error keeps Node's default outcome (exit), so our own bugs
+// stay visible.
+function isBaileysRequestRejection(err) {
+  return (Number.isInteger(err) && err >= 1000 && err <= 4999) ||
+    (Boolean(err?.isBoom) && /@whiskeysockets[\\/]baileys[\\/]/.test(String(err?.stack || '')))
+}
+// <<< retry-crash-guard
+
 async function connect() {
   // A legacy store may be 0644. Fix it through an O_NOFOLLOW descriptor before
   // loadStore reads bytes or any later write can replace it.
@@ -570,6 +607,12 @@ async function connect() {
     // agree, otherwise a daemon-side identity change is silently ignored by
     // the server until the next re-pair.
     browser:             ['Vault Sync', 'Chrome', '120.0.0'],
+    placeholderResendCache: createPlaceholderResendCache({
+      canAskPhone: () => {
+        const user = String(state.creds?.me?.id || '').split('@')[0].split(':')[0]
+        return !user || fs.existsSync(path.join(AUTH_DIR, `session-${user}.0.json`))
+      },
+    }),
   })
 
   sock.ev.on('creds.update', saveCreds)
@@ -676,6 +719,15 @@ async function connect() {
     }
   })
 }
+
+process.on('unhandledRejection', (err) => {
+  if (isBaileysRequestRejection(err)) {
+    console.warn('Baileys request failed in background; sync remains available')
+    return
+  }
+  console.error('\nUnhandled rejection:', err && err.message ? err.message : err)
+  try { protectSensitiveFiles() } finally { process.exit(1) }
+})
 
 connect().catch(err => {
   console.error('\nFatal error:', err.message)

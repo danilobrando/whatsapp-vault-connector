@@ -346,6 +346,7 @@ let connecting = false          // single-flight guard for connect()
 let contactsLoaded = false      // contact store is ~316 MB; parse it once
 let reconnectScheduled = false  // exactly one pending reconnect timer
 let disconnectedSince = null
+let openDeadline = null
 let processRuns = []
 let currentProcessRun = null
 let loggedOutDormant = false
@@ -394,6 +395,7 @@ let decryptFingerprintKey = crypto.randomBytes(32)
 const inboundRing = []         // [{ts, jid}] real inbound, pruned to 24h
 const decryptFailRing = []     // One pending entry per HMAC(chat + message id), pruned to 24h
 const decryptRecoveredRing = [] // [{ts}] failed messages later received decrypted, pruned to 24h
+const unavailableSkippedRing = [] // [{ts}] unavailable nodes whose phone retry was skipped
 const RING_WINDOW_MS = 24 * 60 * 60 * 1000
 
 // Bare number/id of a jid: "PHONE_NUMBER@s.whatsapp.net" -> "PHONE_NUMBER"
@@ -527,6 +529,7 @@ function pruneRings() {
   while (inboundRing.length && inboundRing[0].ts < cutoff) inboundRing.shift()
   while (decryptFailRing.length && decryptFailRing[0].ts < cutoff) decryptFailRing.shift()
   while (decryptRecoveredRing.length && decryptRecoveredRing[0].ts < cutoff) decryptRecoveredRing.shift()
+  while (unavailableSkippedRing.length && unavailableSkippedRing[0].ts < cutoff) unavailableSkippedRing.shift()
 }
 
 // >>> process-history-health
@@ -596,6 +599,7 @@ function inboundHealth() {
     decryptFail1hSteady: countDecryptSteady(60 * 60 * 1000),
     decryptFail24h: decryptFailRing.length,
     decryptRecovered24h: decryptRecoveredRing.length,
+    unavailableSkipped24h: unavailableSkippedRing.length,
     decryptReceptionDegraded: countDecryptSteady(60 * 60 * 1000) >= DRIFT_DECRYPT_1H,
     preKeyRepairNeedsRelinkQuestion: Boolean(preKeyRepairOutcome?.needsQuestion && Date.now() <= preKeyRepairOutcome.at + 30 * 60 * 1000),
     decryptFailureChats1h: [...new Map(decryptFailRing.filter(e => e.ts >= Date.now() - 3600000 && !e.grace).map(e => [`${e.kind}:${e.chat}`, { kind: e.kind, fingerprint: e.chat }])).values()],
@@ -663,7 +667,7 @@ function _trimWindow(arr, now) {
 }
 
 function _recomputeDaemonState(reason) {
-  if (loggedOutDormant) return
+  if (loggedOutDormant || servicePaused) return
   const prev = daemonState
   const now = Date.now()
   _trimWindow(recentReconnects, now)
@@ -949,6 +953,7 @@ function loadState() {
       const cutoff = Date.now() - RING_WINDOW_MS
       for (const e of raw.inboundRing || []) if (e && e.ts > cutoff) inboundRing.push(e)
       for (const e of raw.decryptRecoveredRing || []) if (e && e.ts > cutoff) decryptRecoveredRing.push(e)
+      for (const e of raw.unavailableSkippedRing || []) if (e && e.ts > cutoff) unavailableSkippedRing.push(e)
       // Backfill the grace flag on entries recorded before it existed, using the
       // same rule new entries get: a failure within DECRYPT_GRACE_MS of a process
       // start is renegotiation churn, not drift. Without this, an upgrade's own
@@ -984,6 +989,7 @@ function saveState() {
     inboundRing,
     decryptFailRing,
     decryptRecoveredRing,
+    unavailableSkippedRing,
     decryptFingerprintKey: decryptFingerprintKey.toString('hex'),
     processRuns,
     lastPreKeyRepairAt,
@@ -1874,6 +1880,7 @@ function scheduleReconnect(delayMs, reason) {
 async function connect() {
   if (servicePaused || pauseExpiry() > 0 || loggedOutDormant) return
   if (connecting) { logger.warn('connect() re-entered; ignoring'); return }
+  if (!connected) disconnectedSince ||= new Date().toISOString()
   connecting = true
   try {
     return await _connect()
@@ -2253,6 +2260,7 @@ function protectUndecryptableAck(baseLogger, { env = process.env, current = () =
 // admitted before close. A single unref'ed grace timer performs the final drain.
 function retireSocket(oldSock, guard) {
   if (!oldSock || retiringSockets.has(oldSock)) return
+  if (oldSock === sock && openDeadline) { clearTimeout(openDeadline); openDeadline = null }
   undecryptableAckGuard?.close()
   guard?.close()
   guard?.flush()
@@ -2420,6 +2428,15 @@ async function _connect() {
   })
   humanSender.socketChanged?.(sock)
   offlineGuard = protectOfflineBuffer(sock, { log: (fields, message) => logger.info(fields, message) })
+  if (openDeadline) clearTimeout(openDeadline)
+  const openingSock = sock
+  let opened = false
+  openDeadline = setTimeout(() => {
+    if (sock !== openingSock || opened || connected) return
+    logger.warn('Socket did not open within 120s; ending it so reconnect can run')
+    try { openingSock.end(undefined) } catch { try { openingSock.ws?.close?.() } catch {} }
+  }, 120_000)
+  openDeadline.unref?.()
   observedAckSocket = sock
   undecryptableAckGuard?.setSocket(sock)
   const thisAckGuard = undecryptableAckGuard
@@ -2428,7 +2445,18 @@ async function _connect() {
   // offline nodes separately from consumer progress to expose a stuck queue.
   const observedSock = sock
   for (const tag of ['message', 'receipt', 'notification', 'call']) {
-    sock.ws?.on?.(`CB:${tag}`, (node) => { if (observedSock === sock && node?.attrs?.offline) offlineNodesSeen++ })
+    sock.ws?.on?.(`CB:${tag}`, (node) => {
+      if (observedSock !== sock) return
+      if (node?.attrs?.offline) offlineNodesSeen++
+      const content = node?.content
+      if (tag !== 'message' || !Array.isArray(content) ||
+          !content.some(child => child?.tag === 'unavailable') || content.some(child => child?.tag === 'enc')) return
+      const user = String(state.creds?.me?.id || '').split('@')[0].split(':')[0]
+      if (!user || fs.existsSync(path.join(AUTH_DIR, `session-${user}.0.json`))) return
+      unavailableSkippedRing.push({ ts: Date.now() })
+      logger.warn({ unavailableSkipped24h: countSince(unavailableSkippedRing, RING_WINDOW_MS) },
+        'WhatsApp marked an unavailable message; the phone copy was unavailable and no retry receipt was observed')
+    })
   }
 
   sock.ev.on('creds.update', saveCreds)
@@ -2624,6 +2652,8 @@ async function _connect() {
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
     if (connection === 'open') {
       thisGuard.open()
+      opened = true
+      if (openDeadline) { clearTimeout(openDeadline); openDeadline = null }
       connected = true
       loggedOutDormant = false
       try { fs.unlinkSync(LOGGED_OUT_FILE) } catch {}
@@ -2640,6 +2670,7 @@ async function _connect() {
     if (connection === 'close') {
       // Drain only; _connect() retires the socket, so its creds.update stays live.
       thisGuard.close()
+      if (openDeadline) { clearTimeout(openDeadline); openDeadline = null }
       thisAckGuard?.close()
       connected = false
       humanSender.socketClosed?.(observedSock)
@@ -2702,16 +2733,21 @@ function cleanupOrphanHeartbeatTemps() {
 function authCredentialFingerprint() {
   try {
     const creds = fs.readFileSync(path.join(AUTH_DIR, 'creds.json'))
+    const parsed = JSON.parse(creds.toString('utf8'))
+    if (typeof parsed?.me?.id !== 'string' || !parsed.me.id.trim()) return null
     return crypto.createHmac('sha256', decryptFingerprintKey).update(creds).digest('hex')
-  } catch { return 'missing' }
+  } catch { return null }
 }
 
 function matchingLoggedOutMarker() {
+  let data
   try {
-    const data = JSON.parse(fs.readFileSync(LOGGED_OUT_FILE, 'utf8'))
-    if (data.fingerprint === authCredentialFingerprint()) return true
-    fs.unlinkSync(LOGGED_OUT_FILE)
-  } catch {}
+    data = JSON.parse(fs.readFileSync(LOGGED_OUT_FILE, 'utf8'))
+  } catch (err) { return err?.code !== 'ENOENT' }
+  const fingerprint = authCredentialFingerprint()
+  if (!fingerprint || !data?.fingerprint) return true
+  if (data.fingerprint === fingerprint) return true
+  try { fs.unlinkSync(LOGGED_OUT_FILE) } catch {}
   return false
 }
 
@@ -2734,6 +2770,42 @@ function recordLoggedOut() {
 }
 // <<< runtime-recovery-state
 
+function heartbeatPayload() {
+  return {
+    ts: new Date().toISOString(),
+    pid: process.pid,
+    connected,
+    state: daemonState,
+    ...inboundHealth(),
+    secondsBuffered: offlineGuard?.health().secondsBuffered || 0,
+    forcedFlushes: forcedFlushesTotal + (offlineGuard?.health().forcedFlushes || 0),
+    undecryptableAcksTotal,
+    undecryptableAcksFailed,
+    lidSenderAcksTotal,
+    lidSenderAcksFailed,
+    generalMessageAcksTotal,
+    generalMessageAcksFailed,
+    offlineNodesSeen,
+    lastOfflineProgressAt,
+    messageStoreSize: messageStore.size,
+    indexSize: jidToFile.size,
+    reconnectsInWindow: recentReconnects.length,
+    successfulSendsInWindow: recentSuccessfulSends.length,
+  }
+}
+
+function writeInitialHeartbeat() {
+  const temp = `${HEARTBEAT_FILE}.tmp-${process.pid}`
+  try {
+    fs.writeFileSync(temp, JSON.stringify(heartbeatPayload()), { mode: 0o600 })
+    fs.renameSync(temp, HEARTBEAT_FILE)
+    fs.chmodSync(HEARTBEAT_FILE, 0o600)
+  } catch (err) {
+    try { fs.unlinkSync(temp) } catch {}
+    logger.warn({ errorClass: err?.name || 'Error' }, 'Could not publish initial heartbeat')
+  }
+}
+
 // >>> bounded-log-rotation
 function rotateLaunchdLogs() {
   const maxBytes = 10 * 1024 * 1024
@@ -2745,13 +2817,16 @@ function rotateLaunchdLogs() {
       const previous = `${logPath}.1`
       const older = `${logPath}.2`
       try { if (fs.existsSync(previous)) fs.copyFileSync(previous, older) } catch {}
-      fd = fs.openSync(logPath, 'r')
-      const length = Math.min(size, maxBytes)
-      const tail = Buffer.alloc(length)
-      const read = fs.readSync(fd, tail, 0, length, Math.max(0, size - length))
-      fs.closeSync(fd); fd = undefined
-      fs.writeFileSync(previous, tail.subarray(0, read))
-      fs.truncateSync(logPath, 0)
+      try {
+        fd = fs.openSync(logPath, 'r')
+        const length = Math.min(size, maxBytes)
+        const tail = Buffer.alloc(length)
+        const read = fs.readSync(fd, tail, 0, length, Math.max(0, size - length))
+        fs.writeFileSync(previous, tail.subarray(0, read))
+      } catch {} finally {
+        if (fd !== undefined) { try { fs.closeSync(fd) } catch {}; fd = undefined }
+      }
+      try { fs.truncateSync(logPath, 0) } catch {}
     } catch {
       if (fd !== undefined) { try { fs.closeSync(fd) } catch {} }
       // Logging must never make the daemon exit, especially when the disk is full.
@@ -2805,12 +2880,21 @@ function startPeriodicTasks() {
     if (pauseActive !== servicePaused) {
       servicePaused = pauseActive
       if (servicePaused) {
+        if (sock) {
+          connected = false
+          disconnectedSince ||= new Date().toISOString()
+          retireSocket(sock, offlineGuard)
+          offlineGuard = null
+        }
         daemonState = 'PAUSED'
       } else if (loggedOutDormant) {
         daemonState = 'LOGGED_OUT'
       } else {
         daemonState = DAEMON_STATE.STARTING
-        connect().catch(err => logger.error({ errorClass: err?.name || 'Error' }, 'Connect after pause failed'))
+        connect().catch(err => {
+          logger.error({ errorClass: err?.name || 'Error' }, 'Connect after pause failed')
+          scheduleReconnect(reconnectDelay, 'retry-after-pause')
+        })
       }
     }
     if (loggedOutDormant && !matchingLoggedOutMarker() && !servicePaused) {
@@ -2818,7 +2902,10 @@ function startPeriodicTasks() {
       daemonState = DAEMON_STATE.STARTING
       disconnectedSince = null
       logger.info('Credentials changed after logout; attempting connection')
-      connect().catch(err => logger.error({ errorClass: err?.name || 'Error' }, 'Connect after re-pair failed'))
+      connect().catch(err => {
+        logger.error({ errorClass: err?.name || 'Error' }, 'Connect after re-pair failed')
+        scheduleReconnect(reconnectDelay, 'retry-after-repair')
+      })
     }
     if (!signalSince) {
       signalSince = new Date().toISOString()
@@ -2830,27 +2917,7 @@ function startPeriodicTasks() {
       maybeRepairPreKeys().catch(err => logger.warn({ errorClass: err?.name || 'Error' }, 'Pre-key repair failed'))
     }
     const heartbeatTemp = `${HEARTBEAT_FILE}.tmp-${process.pid}`
-    fs.writeFile(heartbeatTemp, JSON.stringify({
-      ts: new Date().toISOString(),
-      pid: process.pid,
-      connected,
-      state: daemonState,
-      ...inboundHealth(),
-      secondsBuffered: offlineGuard?.health().secondsBuffered || 0,
-      forcedFlushes: forcedFlushesTotal + (offlineGuard?.health().forcedFlushes || 0),
-      undecryptableAcksTotal,
-      undecryptableAcksFailed,
-      lidSenderAcksTotal,
-      lidSenderAcksFailed,
-      generalMessageAcksTotal,
-      generalMessageAcksFailed,
-      offlineNodesSeen,
-      lastOfflineProgressAt,
-      messageStoreSize: messageStore.size,
-      indexSize: jidToFile.size,
-      reconnectsInWindow: recentReconnects.length,
-      successfulSendsInWindow: recentSuccessfulSends.length,
-    }), { mode: 0o600 }, (err) => {
+    fs.writeFile(heartbeatTemp, JSON.stringify(heartbeatPayload()), { mode: 0o600 }, (err) => {
       if (err) { heartbeatWriting = false; fs.unlink(heartbeatTemp, () => {}); return }
       fs.rename(heartbeatTemp, HEARTBEAT_FILE, (renameError) => {
         heartbeatWriting = false
@@ -2906,7 +2973,7 @@ function startPeriodicTasks() {
         // session-keys check came to report "clean slate" forever, by absence
         // of its own input. Truncating in place keeps the fd valid.
         const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')
-        fs.copyFileSync(logPath, `${logPath}.${stamp}`)
+        try { fs.copyFileSync(logPath, `${logPath}.${stamp}`) } catch {}
         fs.truncateSync(logPath, 0)
         // Keep 5 dated generations. A single .1 destroyed on every cycle gave a
         // forensic window shorter than the 28-day incident it had to explain.
@@ -2956,7 +3023,8 @@ function createPlaceholderResendCache({ canAskPhone }) {
 // server/connection error keeps Node's default outcome (exit), so our own bugs
 // stay visible.
 function isBaileysRequestRejection(err) {
-  return Boolean(err?.isBoom) && /@whiskeysockets[\\/]baileys[\\/]/.test(String(err?.stack || ''))
+  return (Number.isInteger(err) && err >= 1000 && err <= 4999) ||
+    (Boolean(err?.isBoom) && /@whiskeysockets[\\/]baileys[\\/]/.test(String(err?.stack || '')))
 }
 // <<< retry-crash-guard
 
@@ -2967,6 +3035,7 @@ async function main() {
   acquireLock()
   loadState()
   beginProcessRun()
+  writeInitialHeartbeat()
   loadMessageStore()
   buildFileIndex()
 
@@ -3002,7 +3071,10 @@ async function main() {
   process.on('SIGINT', () => { void shutdown('SIGINT') })
   process.on('unhandledRejection', (err) => {
     if (isBaileysRequestRejection(err)) {
-      logger.warn({ code: err.data ?? err.output?.statusCode, reason: String(err.message || '').slice(0, 80) }, 'Baileys request failed in background; daemon stays up')
+      logger.warn({ code: Number.isInteger(err) ? err : (err.data ?? err.output?.statusCode), reason: String(err.message || '').slice(0, 80) }, 'Baileys request failed in background; daemon stays up')
+      if (!connected && sock) {
+        try { sock.end(undefined) } catch { try { sock.ws?.close?.() } catch {} }
+      }
       return
     }
     logger.fatal({ err }, 'Unhandled rejection')

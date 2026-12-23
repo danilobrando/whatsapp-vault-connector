@@ -170,8 +170,10 @@ choice, and prepares `npm ci` from the lockfiles before replacing the running
 programs. A backup of the previous `node_modules` is kept as `node_modules.prev`.
 The updater observes the daemon for up to 45 seconds
 (`WA_UPDATE_HEALTH_SECONDS` can change it), finishing early after two consecutive
-fresh heartbeats with `connected=true` and the same PID. A dead PID or logged-out state
-fails the update; `connected=false` by itself is accepted while offline.
+fresh heartbeats with `connected=true` and the same PID. A dead PID or a newly
+logged-out state fails the update. If it was already logged out before the update,
+a live daemon with a fresh heartbeat is accepted and the updater reports that
+re-pairing is needed. `connected=false` by itself is accepted while offline.
 It keeps previous programs, plists, skill, and lockfiles in `.update-prev/`;
 run `bash "<vault>/connectors/whatsapp/update.sh" --rollback` to restore the
 latest snapshot once. Its manifest records which dependency trees it moved

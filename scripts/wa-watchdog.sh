@@ -34,6 +34,9 @@ LOCK_FILE="$SCRIPT_DIR/.daemon.lock"
 UPDATE_LOCK_DIR="$SCRIPT_DIR/.update-lock"
 PAUSE_FILE="$SCRIPT_DIR/.wa-paused"
 LOGGED_OUT_ALERTED="$SCRIPT_DIR/.wa-logged-out-alerted"
+REACHABLE_SINCE="$SCRIPT_DIR/.wa-watchdog-reachable"
+RESTART_STAMP="$SCRIPT_DIR/.wa-restart-last"   # shared with wa-fix.py
+RESTART_GRACE_SECONDS=180
 LOGFILE="$SCRIPT_DIR/logs/watchdog.log"
 # >>> install-identity (kept as one block: scripts/test/instance-pid-f3.test.mjs runs it)
 # This install's launchd jobs, found by what they run, not by their name.
@@ -137,11 +140,15 @@ p=sys.argv[1]; limit=5*1024*1024
 try:
     if os.path.getsize(p) <= limit: raise SystemExit(0)
     previous=p+'.1'
-    if os.path.exists(previous): os.unlink(previous)
-    with open(p,'rb') as f:
-        f.seek(-limit, os.SEEK_END); tail=f.read()
-    with open(previous,'wb') as f: f.write(tail)
-    with open(p, 'w'): pass
+    try:
+        if os.path.exists(previous): os.unlink(previous)
+        with open(p,'rb') as f:
+            f.seek(-limit, os.SEEK_END); tail=f.read()
+        with open(previous,'wb') as f: f.write(tail)
+    except OSError: pass
+    try:
+        with open(p, 'w'): pass
+    except OSError: pass
 except OSError: pass
 PYEOF
 }
@@ -185,6 +192,10 @@ except Exception: print('${2:-}')
 " 2>/dev/null || echo "${2:-}"
 }
 
+CONNECTED="$(hb connected false)"
+DAEMON_STATE="$(hb state '')"
+DISCONNECTED_SINCE="$(hb disconnectedSince '')"
+
 # ── Sleep detection ──────────────────────────────────────────────────────────
 # A closed laptop is not a broken connector. Killing the daemon after a sleep
 # forces a fresh Signal renegotiation for nothing, and each renegotiation is a
@@ -202,22 +213,26 @@ KICKSTARTS_24H=0
 LAST_KICKSTART_EPOCH=0
 if [ -f "$HEALTH_LOG" ]; then
   _KS="$(python3 - "$HEALTH_LOG" <<'PYEOF' 2>/dev/null || echo '0|0'
-import json, os, pathlib, sys, tempfile, time
-p=pathlib.Path(sys.argv[1]); cut=time.time()-86400; keep_cut=time.time()-7*86400
-count=last=0; stale=False; retained=[]
+import json, os, pathlib, sys, time
+p=pathlib.Path(sys.argv[1]); now=time.time(); cut=now-86400; keep_cut=now-7*86400; rewrite_cut=now-8*86400
+count=last=0; oldest=None; records=[]
 try:
     with p.open('r',encoding='utf-8',errors='replace') as f:
         for line in f:
             try: d=json.loads(line); epoch=float(d.get('epoch',0) or 0)
-            except Exception: continue
-            if epoch < keep_cut: stale=True; continue
-            retained.append(line)
+            except Exception:
+                records.append((line,None)); continue
+            if oldest is None: oldest=epoch
+            records.append((line,epoch))
             if d.get('kickstarted') and epoch > cut:
                 count+=1; last=max(last,int(epoch))
-    if stale:
-        tmp=p.with_name(p.name+'.tmp')
+    if oldest is not None and oldest < rewrite_cut:
+        retained=[line for line,epoch in records if epoch is not None and epoch >= keep_cut]
+        mode=p.stat().st_mode & 0o777
+        tmp=p.with_name(p.name+f'.tmp-{os.getpid()}')
         try:
             with tmp.open('w',encoding='utf-8') as f: f.writelines(retained)
+            os.chmod(tmp,mode)
             os.replace(tmp,p)
         except OSError:
             try: tmp.unlink()
@@ -277,6 +292,31 @@ for _cand in "$(head -c 32 "$LOCK_FILE" 2>/dev/null | tr -cd '0-9')" $(launchd_p
 done
 # <<< pid-resolution
 
+sync_running() {
+  local p args first cwd
+  for p in $(pgrep -u "$(id -u)" -f sync.mjs 2>/dev/null); do
+    args="$(ps -p "$p" -o args= 2>/dev/null)" || continue
+    first="${args%% *}"; first="${first##*/}"
+    case "$first" in node*) ;; *) continue ;; esac
+    case " $args " in *" sync.mjs "*|*"/sync.mjs "*) ;; *) continue ;; esac
+    cwd="$(LC_ALL=en_US.UTF-8 "$LSOF_BIN" -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+    if [ -n "$cwd" ] && [ -e "$cwd" ] && [ "$cwd" -ef "$SCRIPT_DIR" ]; then return 0; fi
+    # An explicit path is enough; a relative script name needs a readable cwd.
+    case "$args" in *"$SCRIPT_DIR/sync.mjs"*) [ -f "$SCRIPT_DIR/sync.mjs" ] && return 0 ;; esac
+    if [ -n "$cwd" ] && [ -e "$cwd" ] && [ -f "$cwd/sync.mjs" ] && [ "$cwd/sync.mjs" -ef "$SCRIPT_DIR/sync.mjs" ]; then return 0; fi
+  done
+  return 1
+}
+
+# Seconds since a process started ([[dd-]hh:]mm:ss); 999999 when unreadable.
+process_age() {
+  ps -p "$1" -o etime= 2>/dev/null | awk '
+    { gsub(/ /, ""); if ($0 !~ /^([0-9]+-)?([0-9]+:)?[0-9]+:[0-9]+$/) { print 999999; exit }
+      d=0; if (split($0, p, "-") == 2) { d=p[1]; $0=p[2] }
+      n=split($0, t, ":"); s=0; for (i=1; i<=n; i++) s=s*60+t[i]; print d*86400+s; exit }
+    END { if (NR == 0) print 999999 }'
+}
+
 restart_daemon() {
   if [ "$PAUSED" -eq 1 ]; then
     REASON="paused"; log "intentional pause is active; not loading or restarting jobs"
@@ -284,6 +324,10 @@ restart_daemon() {
   fi
   if [ "$UPDATE_LOCK_LIVE" -eq 1 ]; then
     REASON="update_locked"; log "update transaction is active; not loading or restarting daemon"
+    return 1
+  fi
+  if sync_running; then
+    REASON="pairing"; log "sync.mjs is running for this install; not loading or restarting daemon"
     return 1
   fi
   if [ "$KICKSTARTS_24H" -ge "$KICKSTART_BREAKER" ] && \
@@ -299,6 +343,13 @@ restart_daemon() {
     log "no launchd job runs $SCRIPT_DIR; refusing to kickstart '$DAEMON_LABEL'"
     return 1
   fi
+  if [ -n "${1:-}" ] && [ "$(process_age "$1")" -lt "$RESTART_GRACE_SECONDS" ]; then
+    # Loading the message store takes minutes on a busy Mac, and until then the
+    # heartbeat on disk is the previous process's.
+    REASON="starting"; log "PID $1 started less than ${RESTART_GRACE_SECONDS}s ago; giving it time"
+    return 1
+  fi
+  : > "$RESTART_STAMP" 2>/dev/null || true
   if [ -n "${1:-}" ]; then
     # Give the daemon its SIGTERM handler a chance: it persists state, the
     # message store and releases the lock. SIGKILL skipped all of that.
@@ -309,21 +360,33 @@ restart_daemon() {
     done
     ps -p "$1" >/dev/null 2>&1 && { log "PID $1 ignored SIGTERM; SIGKILL"; kill -KILL "$1" 2>/dev/null; }
   fi
+  KICKED=1
   if ! job_loaded "$DAEMON_LABEL_VERIFIED" "$DAEMON_LABEL"; then
     launchctl bootstrap "gui/$(id -u)" "$DAEMON_PLIST" >/dev/null 2>&1 || {
       REASON="bootstrap_failed"; log "could not bootstrap this install's daemon job from its verified plist"; return 1;
     }
   else
-    launchctl kickstart -k "gui/$(id -u)/$DAEMON_LABEL" >/dev/null 2>&1
+    # With no PID found, do not pass -k: it would kill a daemon that is only
+    # slow to appear. Without it, launchctl starts a stopped job and leaves a
+    # running one alone.
+    local kill_flag=""
+    [ -n "${1:-}" ] && kill_flag="-k"
+    launchctl kickstart $kill_flag "gui/$(id -u)/$DAEMON_LABEL" >/dev/null 2>&1 || {
+      REASON="bootstrap_failed"; log "could not kickstart this install's daemon job"; return 1;
+    }
   fi
-  KICKED=1
+  RESTART_SUCCEEDED=1
   return 0
 }
 
+KICKED=0
+RESTART_SUCCEEDED=0
 if [ "$PAUSED" -eq 1 ]; then
   REASON="paused"; log "intentional pause active until $PAUSE_UNTIL; no launchctl action"
 elif [ "$UPDATE_LOCK_LIVE" -eq 1 ]; then
   REASON="update_locked"; log "update transaction active; no launchctl action"
+elif [ "$DAEMON_STATE" = LOGGED_OUT ]; then
+  REASON="logged_out"; log "daemon is dormant after LOGGED_OUT; no launchctl action"
 elif [ -z "$PID" ] && [ -n "$CWD_UNKNOWN" ]; then
   REASON="cwd_unknown"; log "cannot tell whether daemon.mjs PID(s) $CWD_UNKNOWN are this install's (lsof gave no cwd); not restarting"
 elif [ -z "$PID" ]; then
@@ -342,13 +405,12 @@ elif [ -f "$HEARTBEAT" ]; then
 fi
 
 # ── Job 2: reception ─────────────────────────────────────────────────────────
-CONNECTED="$(hb connected false)"
-DAEMON_STATE="$(hb state '')"
-DISCONNECTED_SINCE="$(hb disconnectedSince '')"
 LAST_IN="$(hb lastInboundRealAt '')"
 JIDS="$(hb inboundRealJids24h 0)"
 DECFAIL="$(hb decryptFail1h 0)"
 CRASHES_1H="$(hb crashes1h 0)"
+_CURRENT_HB_MTIME="$(stat -f %m "$HEARTBEAT" 2>/dev/null || stat -c %Y "$HEARTBEAT" 2>/dev/null || echo 0)"
+if [ $(( NOW - _CURRENT_HB_MTIME )) -gt 3600 ]; then CRASHES_1H=0; fi
 WINDOW_OK="$(hb signalWindowComplete False)"
 IN_AGE_H="$(python3 -c "
 import datetime
@@ -363,6 +425,9 @@ else:
 # A fresh heartbeat with a long disconnection is different from a process
 # failure. Probe the public WhatsApp web endpoint for at most five seconds; a
 # local network outage is not a reason to restart a healthy daemon.
+if [ "$CONNECTED" = true ] || [ "$DAEMON_STATE" = LOGGED_OUT ] || [ "$PAUSED" -eq 1 ] || [ "$UPDATE_LOCK_LIVE" -eq 1 ] || [ "$SLEPT" -eq 1 ]; then
+  rm -f "$REACHABLE_SINCE" 2>/dev/null || true
+fi
 if [ "$PAUSED" -eq 0 ] && [ "$UPDATE_LOCK_LIVE" -eq 0 ] && [ "$KICKED" -eq 0 ] && \
    [ -n "$PID" ] && [ -f "$HEARTBEAT" ] && [ "$CONNECTED" = false ] && \
    [ "$DAEMON_STATE" != LOGGED_OUT ]; then
@@ -381,8 +446,16 @@ PYEOF
      [ "$_DISCONNECTED_AGE" -ge 900 ] 2>/dev/null && [ "$SLEPT" -eq 0 ] && command -v curl >/dev/null 2>&1; then
     _HTTP_CODE="$(curl -L -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 https://web.whatsapp.com/ 2>/dev/null || true)"
     case "$_HTTP_CODE" in
-      ''|000) log "WhatsApp web endpoint unreachable; leaving the disconnected daemon alone" ;;
-      *) REASON="connected_false_15m"; log "heartbeat fresh but disconnected for ${_DISCONNECTED_AGE}s; web endpoint reachable, restart"; restart_daemon "$PID" ;;
+      ''|000) rm -f "$REACHABLE_SINCE" 2>/dev/null || true; log "WhatsApp web endpoint unreachable; leaving the disconnected daemon alone" ;;
+      *)
+        _REACHABLE_AT="$(cat "$REACHABLE_SINCE" 2>/dev/null || echo '')"
+        case "$_REACHABLE_AT" in ''|*[!0-9]*) _REACHABLE_AT="$NOW"; printf '%s\n' "$_REACHABLE_AT" > "$REACHABLE_SINCE" ;; esac
+        if [ $(( NOW - _REACHABLE_AT )) -ge 300 ] && [ "$_DISCONNECTED_AGE" -ge 900 ] 2>/dev/null; then
+          REASON="connected_false_15m"; log "heartbeat fresh and disconnected for ${_DISCONNECTED_AGE}s; web reachable for $(( NOW - _REACHABLE_AT ))s, restart"; restart_daemon "$PID"
+        else
+          log "WhatsApp web endpoint reachable; waiting for five continuous minutes before restart"
+        fi
+        ;;
     esac
   fi
 fi
@@ -411,6 +484,7 @@ if [ "${WA_FORCE_VERDICT:-}" = "DEAF" ]; then
 elif [ "$PAUSED" -eq 1 ]; then
   add_notice "service-pause"
 elif [ "$DAEMON_STATE" = LOGGED_OUT ]; then
+  add_notice "logged-out"
   [ "$LOGGED_OUT_ALREADY_ALERTED" = 0 ] && add_fail "logged-out"
 else
   awk -v a="$IN_AGE_H" -v d="$DEAF_HOURS" 'BEGIN{exit !(a>=0 && a>=d)}' && add_notice "sin-entrantes"
@@ -420,10 +494,17 @@ else
     awk -v a="$IN_AGE_H" 'BEGIN{exit !(a>=9)}' && add_notice "pocos-contactos"
   fi
 fi
-[ "$KICKSTARTS_24H" -ge "$KICKSTART_BUDGET" ] && {
+if [ "$PAUSED" -eq 0 ] && [ "$DAEMON_STATE" != LOGGED_OUT ] && [ "$KICKSTARTS_24H" -ge "$KICKSTART_BUDGET" ]; then
   FAIL_KEYS="${FAIL_KEYS}reinicios-altos,"
   if [ "$VERDICT" = "HEALTHY" ] || [ "$VERDICT" = "QUIET" ]; then VERDICT="THRASHING"; fi
-}
+fi
+if [ -z "$PID" ] && [ "$RESTART_SUCCEEDED" -eq 0 ]; then
+  if [ "$PAUSED" -eq 1 ] || [ "$UPDATE_LOCK_LIVE" -eq 1 ] || [ "$REASON" = pairing ]; then
+    add_notice "servicio-en-mantenimiento"
+  else
+    add_fail "servicio-no-carga"
+  fi
+fi
 # ── Job 3: health line, every run, no exceptions ─────────────────────────────
 python3 - "$HEALTH_LOG" "$VERDICT" "$LAST_IN" "$JIDS" "$DECFAIL" "$KICKED" "$REASON" "$KICKSTARTS_24H" "$IN_AGE_H" "${FAIL_KEYS%,}" "${NOTICE_KEYS%,}" "$DAEMON_STATE" "$CRASHES_1H" <<'PYEOF' 2>/dev/null
 import json, sys, time, datetime
@@ -475,6 +556,8 @@ if [ "${WA_FORCE_VERDICT:-}" = "DEAF" ]; then
   HEADLINE="TEST ALERT — forced-test"
 elif [[ "$FAIL_KEYS" == *logged-out* ]]; then
   HEADLINE="LOGGED OUT — re-pairing needs your phone"
+elif [[ "$FAIL_KEYS" == *servicio-no-carga* ]]; then
+  HEADLINE="DAEMON DID NOT START"
 elif [[ "$FAIL_KEYS" == *caidas-seguidas* ]]; then
   HEADLINE="DAEMON CRASH LOOP"
 elif [[ "$FAIL_KEYS" == *descifrado-alto* ]]; then
@@ -489,7 +572,16 @@ if [ "${WA_FORCE_VERDICT:-}" = "DEAF" ]; then
 This is a forced test of the configured WhatsApp alert channel.
 "
 elif [[ "$FAIL_KEYS" == *logged-out* ]]; then
-  BODY="WhatsApp logged this device out. Re-pairing needs the phone: open Linked Devices in WhatsApp and pair this connector again. Existing credentials were kept."
+  BODY="WhatsApp logged this device out. Re-pairing needs the phone. Run:
+    python3 '$SCRIPT_DIR/wa-fix.py' repair
+
+Open Linked Devices in WhatsApp and scan the QR. Existing credentials were kept."
+elif [[ "$FAIL_KEYS" == *servicio-no-carga* ]]; then
+  BODY="The daemon is not running and the watchdog could not start it.
+
+Check System Settings > General > Login Items & Extensions, then run:
+    python3 '$SCRIPT_DIR/wa-fix.py' fix
+"
 elif [[ "$FAIL_KEYS" == *caidas-seguidas* ]]; then
   BODY="The daemon has exited unexpectedly several times.
 
@@ -553,11 +645,22 @@ if [ "$sent" = "none" ] && [ -n "$ALERT_TO" ]; then
       | /usr/sbin/sendmail -t >>"$LOGFILE" 2>&1 && sent="sendmail"
   fi
 fi
-osascript -e "display notification \"${HEADLINE}\" with title \"WhatsApp connector\"" 2>/dev/null || true
-[ "$sent" = "none" ] && log "WARNING: no durable alert channel configured (set ALERT_EMAIL or WA_ALERT_COMMAND); only a local notification was shown"
+local_sent=0
+if osascript -e "display notification \"${HEADLINE}\" with title \"WhatsApp connector\"" 2>/dev/null; then
+  local_sent=1
+fi
+if [ "$sent" = "none" ]; then
+  if [ "$local_sent" -eq 1 ]; then
+    log "WARNING: no durable alert channel configured (set ALERT_EMAIL or WA_ALERT_COMMAND); only a local notification was delivered"
+  else
+    log "ERROR: neither a durable alert channel nor the local notification delivered the alert"
+  fi
+fi
 
 printf '%s\n%s\n' "$NOW" "${FAIL_KEYS%,}" > "$ALERT_STATE"
-[[ ",$FAIL_KEYS," == *,logged-out,* ]] && : > "$LOGGED_OUT_ALERTED"
+if [[ ",$FAIL_KEYS," == *,logged-out,* ]] && { [ "$sent" != none ] || { [ -z "$ALERT_CMD$ALERT_TO" ] && [ "$local_sent" -eq 1 ]; }; }; then
+  : > "$LOGGED_OUT_ALERTED"
+fi
 log "ALERT sent (channel=${sent}) verdict=$VERDICT keys=${FAIL_KEYS%,}"
 rotate_small_log
 exit 0

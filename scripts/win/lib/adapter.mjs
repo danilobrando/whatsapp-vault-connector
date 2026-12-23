@@ -86,7 +86,8 @@ function createPlaceholderResendCache({ canAskPhone }) {
 // server/connection error keeps Node's default outcome (exit), so our own bugs
 // stay visible.
 function isBaileysRequestRejection(err) {
-  return Boolean(err?.isBoom) && /@whiskeysockets[\\/]baileys[\\/]/.test(String(err?.stack || ''))
+  return (Number.isInteger(err) && err >= 1000 && err <= 4999) ||
+    (Boolean(err?.isBoom) && /@whiskeysockets[\\/]baileys[\\/]/.test(String(err?.stack || '')))
 }
 // <<< retry-crash-guard
 

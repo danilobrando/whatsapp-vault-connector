@@ -19,7 +19,11 @@ test('in-place update preserves auth bytes, atomically replaces its updater and 
     assert.equal(fs.readFileSync(path.join(f.scriptsDir, 'atomic-auth-state.mjs'), 'utf8'), fs.readFileSync(path.join(f.source, 'scripts/atomic-auth-state.mjs'), 'utf8'))
     assert.equal(fs.readFileSync(path.join(f.scriptsDir, 'update.sh'), 'utf8'), distinctUpdater)
     assert.ok(fs.existsSync(path.join(f.scriptsDir, 'node_modules.prev', 'old-module.txt')))
-    const ignoreEntries = ['node_modules.prev/', 'mcp/node_modules.prev/', '.update-txn.*/', '.update-prev/']
+    const ignoreEntries = [
+      'node_modules.prev/', 'mcp/node_modules.prev/', '.update-txn.*/', '.update-prev/',
+      '.wa-paused*', '.wa-logged-out', '.wa-logged-out-alerted', '.daemon_heartbeat.tmp-*',
+      '.daemon_heartbeat.logout-*', '.wa-watchdog-reachable', '.update-lock*/', 'logs/',
+    ]
     for (const entry of ignoreEntries) assert.equal(fs.readFileSync(path.join(f.scriptsDir, '.gitignore'), 'utf8').split(/\r?\n/).filter((line) => line === entry).length, 1)
     const repeatedUpdate = runUpdate(f, ['--source', f.source])
     assert.equal(repeatedUpdate.status, 0, `${repeatedUpdate.stdout}\n${repeatedUpdate.stderr}`)
@@ -86,6 +90,9 @@ export async function resolve(specifier, context, nextResolve) {
     })
     const daemon = runDaemon()
     assert.equal(daemon.status, 0, `${daemon.stdout}\n${daemon.stderr}`)
+    const firstHeartbeat = JSON.parse(fs.readFileSync(path.join(f.scriptsDir, '.daemon_heartbeat'), 'utf8'))
+    assert.equal(firstHeartbeat.connected, false)
+    assert.equal(firstHeartbeat.starts24h, 1, 'beginProcessRun is published before the first connection attempt')
     const session = JSON.parse(fs.readFileSync(capture, 'utf8'))
     assert.equal(session.registered, true)
     assert.equal(session.qrRequested, false)
