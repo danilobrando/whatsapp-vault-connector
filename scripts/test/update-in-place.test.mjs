@@ -237,7 +237,7 @@ test('one-off --source does not replace a registered checkout and warns when ver
   const f = createUpdateFixture()
   try {
     const registered = path.join(f.temp, 'registered-checkout')
-    fs.mkdirSync(registered)
+    fs.mkdirSync(path.join(registered, '.git'), { recursive: true })
     fs.writeFileSync(path.join(f.scriptsDir, '.connector-source'), `${registered}\n`)
     fs.writeFileSync(path.join(f.scriptsDir, 'package.json'), '{"name":"whatsapp-vault-connector","version":"3.1.0"}\n')
     const result = runUpdate(f, ['--source', f.source])
@@ -252,11 +252,29 @@ test('one-off --source does not replace a registered checkout and warns when ver
   }
 })
 
+test('a new ZIP replaces an older registered ZIP, so a later plain update does not go back', () => {
+  const f = createUpdateFixture()
+  try {
+    const old = path.join(f.temp, 'old-zip')
+    fs.cpSync(f.source, old, { recursive: true })
+    fs.appendFileSync(path.join(old, 'scripts', 'daemon.mjs'), '\n// OLD RELEASE\n')
+    fs.writeFileSync(path.join(f.scriptsDir, '.connector-source'), `${old}\n`)
+    const first = runUpdate(f, ['--source', f.source])
+    assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`)
+    assert.equal(fs.readFileSync(path.join(f.scriptsDir, '.connector-source'), 'utf8'), `${f.source}\n`)
+    const second = runUpdate(f)
+    assert.equal(second.status, 0, `${second.stdout}\n${second.stderr}`)
+    assert.doesNotMatch(fs.readFileSync(path.join(f.scriptsDir, 'daemon.mjs'), 'utf8'), /OLD RELEASE/)
+  } finally {
+    cleanupFixture(f)
+  }
+})
+
 test('running a package updater uses that package instead of a different registered checkout', () => {
   const f = createUpdateFixture()
   try {
     const registered = path.join(f.temp, 'registered-checkout')
-    fs.mkdirSync(registered)
+    fs.mkdirSync(path.join(registered, '.git'), { recursive: true })
     fs.writeFileSync(path.join(f.scriptsDir, '.connector-source'), `${registered}\n`)
     fs.writeFileSync(path.join(f.scriptsDir, 'package.json'), '{"name":"whatsapp-vault-connector","version":"3.1.0"}\n')
     assertIsolatedDoubles(f)

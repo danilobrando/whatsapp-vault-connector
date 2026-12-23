@@ -924,8 +924,11 @@ if [ -n "$SOURCE_VERSION" ] && [ -n "$INSTALLED_VERSION" ]; then
   fi
 fi
 
+# A registered clone follows main, so a one-off snapshot does not replace it. An
+# extracted ZIP never advances: keeping the old one would make the next plain
+# "update" silently reinstall that older version.
 SOURCE_TO_REGISTER="$SOURCE_DIR"
-if [ -n "$REGISTERED_SOURCE" ] && [ -d "$REGISTERED_SOURCE" ]; then
+if [ -n "$REGISTERED_SOURCE" ] && [ -e "$REGISTERED_SOURCE/.git" ]; then
   SOURCE_TO_REGISTER="$REGISTERED_SOURCE"
 fi
 

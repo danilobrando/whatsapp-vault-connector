@@ -191,7 +191,8 @@ current `baileys_auth/` and preserves it. For the
 first update from a Mac ZIP, run that ZIP's `update.sh`; for later ZIP updates,
 extract the new package and run the installed updater with
 `--source "/path/to/extracted/package"`. A one-off `--source` does not replace an
-existing registered checkout; the updater warns if the source package version
+existing registered git clone, while a new ZIP replaces an older one, so a later
+plain update never goes back to it; the updater warns if the source package version
 does not advance. ZIP users should pass each new extraction explicitly. If no
 source is available, it stops before changing the installation and explains
 how to recover.
