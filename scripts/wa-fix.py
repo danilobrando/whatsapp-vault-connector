@@ -2219,9 +2219,10 @@ def cmd_repair(args) -> int:
     - Any state where baileys_auth/ is intact but the peer no longer trusts it
 
     The flow:
-      1. Snapshot baileys_auth/ to baileys_auth_pre_repair_<ts>/ for rollback
-      2. Unload daemon launchd plist (clean stop)
-      3. Wipe baileys_auth/, lock, heartbeat
+      1. Unload daemon launchd plist (clean stop)
+      2. Set baileys_auth/ aside as baileys_auth_pre_repair_<ts>/; it comes back
+         by itself if the pairing does not finish
+      3. Clear lock, heartbeat and old QR
       4. Launch sync.mjs in background — pulls a QR from WhatsApp
       5. Render the QR as PNG + open Preview (fallback: terminal ASCII)
       6. User scans QR with phone
@@ -2332,7 +2333,7 @@ def _finish_repair(state: dict) -> None:
     if not state.get("down") or state.get("loaded"):
         return
     backup = state.get("backup")
-    if state.get("wiped") and not _registered_creds() and backup is not None and backup.is_dir():
+    if not _registered_creds() and backup is not None and backup.is_dir():
         try:
             if AUTH_DIR.is_dir():
                 shutil.rmtree(AUTH_DIR)
@@ -2388,55 +2389,49 @@ def _repair_steps(args, state: dict) -> int:
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_dir = SCRIPT_DIR / f"baileys_auth_pre_repair_{ts}"
 
-    # 1. Backup
-    print(f"[1/7] Backing up baileys_auth/ → {backup_dir.name}/...")
+    # 1. Stop daemon, and any sync.mjs an interrupted repair left behind: two of
+    # them would write the same credentials and QR file.
+    print("[1/7] Stopping daemon...")
+    state["down"] = True
+    for pid in _own_sync_pids():
+        _stop_process(pid, lambda: pid in _own_sync_pids())
+    if _own_sync_pids() or not _daemon_held_down():
+        print("      FAILED: the daemon or a previous pairing is still running. Nothing was changed.")
+        return 2
+    print("      Daemon: stopped")
+
+    # 2. Set the session aside with one rename, once nothing writes to it. There
+    # is no moment with half a session, so whatever interrupts repair, either the
+    # original is in place or the backup is complete.
+    print(f"[2/7] Setting baileys_auth/ aside as {backup_dir.name}/...")
     if AUTH_DIR.is_dir():
+        state["backup"] = backup_dir
         try:
-            subprocess.run(["cp", "-R", str(AUTH_DIR), str(backup_dir)],
-                          check=True, capture_output=True, timeout=120)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            print(f"      FAILED: {e}")
+            AUTH_DIR.rename(backup_dir)
+        except OSError as e:
+            print(f"      FAILED: {e}. Nothing was changed.")
             return 2
-        # The snapshot is a complete Signal identity. Lock it down immediately —
-        # two of the historical backups were world-readable — and exclude it from
-        # Time Machine so the credential is not replicated to every backup disk.
+        # The backup is a complete Signal identity. Lock it down (two historical
+        # backups were world-readable) and keep it out of Time Machine.
         try:
             os.chmod(backup_dir, 0o700)
             for q in backup_dir.rglob("*"):
                 os.chmod(q, 0o700 if q.is_dir() else 0o600)
         except OSError:
             pass
-        subprocess.run(["tmutil", "addexclusion", str(backup_dir)],
-                       capture_output=True, timeout=15)
-        print(f"      OK ({subprocess.run(['du', '-sh', str(backup_dir)], capture_output=True, text=True).stdout.split()[0]}, mode 0700, excluded from Time Machine)")
+        try:
+            subprocess.run(["tmutil", "addexclusion", str(backup_dir)], capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        print("      OK (mode 0700, excluded from Time Machine)")
     else:
         print("      No auth dir to back up (first-time pairing).")
 
-    # 2. Stop daemon, and any sync.mjs an interrupted repair left behind: two of
-    # them would write the same credentials and QR file.
-    print("[2/7] Stopping daemon...")
-    state["down"] = True
-    for pid in _own_sync_pids():
-        _stop_process(pid, lambda: pid in _own_sync_pids())
-    if _own_sync_pids() or not _daemon_held_down():
-        print("      FAILED: the daemon or a previous pairing is still running. Nothing was erased.")
-        return 2
-    print("      Daemon: stopped")
-
-    # 3. Wipe
-    print("[3/7] Wiping baileys_auth/, lock, heartbeat...")
-    state["backup"] = backup_dir if backup_dir.is_dir() else None
-    state["wiped"] = True
-    try:
-        if AUTH_DIR.is_dir():
-            subprocess.run(["rm", "-rf", str(AUTH_DIR)], check=True, timeout=60)
-        for p in (LOCK_FILE, HEARTBEAT_FILE, PAIR_LOG, QR_RAW_FILE):
-            try: p.unlink()
-            except (OSError, FileNotFoundError): pass
-    except subprocess.CalledProcessError as e:
-        print(f"      FAILED: {e}")
-        return 2
-    print("      Cleared.")
+    # 3. Leftovers of the previous run
+    print("[3/7] Clearing lock, heartbeat and old QR...")
+    for p in (LOCK_FILE, HEARTBEAT_FILE, PAIR_LOG, QR_RAW_FILE):
+        try: p.unlink()
+        except OSError: pass
 
     # 4. Launch sync.mjs
     print(f"[4/7] Launching sync.mjs (QR will appear shortly)...")

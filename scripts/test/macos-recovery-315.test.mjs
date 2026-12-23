@@ -974,3 +974,19 @@ test('watchdog rereads the lock before loading and waits for a heartbeat that re
     assert.equal(proc.signalCode, null)
   } finally { proc.kill('SIGKILL'); cleanup(g) }
 })
+
+test('interrupting repair before pairing starts gives back the whole session', () => {
+  // The interruption lands right after the rename, and before it.
+  for (const where of ['ch=w.os.chmod\nw.os.chmod=lambda p,*a,**k: (_ for _ in ()).throw(KeyboardInterrupt()) if "pre_repair" in str(p) else ch(p,*a,**k)', 'w._daemon_held_down=lambda: (_ for _ in ()).throw(KeyboardInterrupt())']) {
+    const r = repairFixture('exec /bin/sleep 60')
+    try {
+      const auth = path.join(r.f.dir, 'baileys_auth')
+      for (let i = 0; i < 300; i++) fs.writeFileSync(path.join(auth, `session-${i}.json`), '{}')
+      const run = call(r.f, 'python3', ['-c', r.body.replace('raise SystemExit', `${where}\nraise SystemExit`)], { STUB_HTTP_CODE: '200' })
+      assert.equal(run.status, 130, run.stdout + run.stderr)
+      assert.equal(fs.readdirSync(auth).length, 301)
+      assert.equal(r.creds(), 'old@lid')
+      assert.match(calls(r.f), /^load .*daemon\.plist$/m)
+    } finally { cleanup(r.f) }
+  }
+})
